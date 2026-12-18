@@ -68,7 +68,7 @@ function render() {
     .map((c) => ({ ...c, n: c.right + c.wrong }))
     .sort((a, b) => (wilsonLower(b.right, b.n) ?? -1) - (wilsonLower(a.right, a.n) ?? -1))
   $("callers").innerHTML = rows.length
-    ? rows.map((c) => `<tr><td><a href="${EXPLORER}/address/${c.address}">${short(c.address)}</a>${account && c.address.toLowerCase() === account.toLowerCase() ? " (you)" : ""}</td><td>${c.n}${c.posted - c.n - c.voided > 0 ? ` <span class="muted">+${c.posted - c.n - c.voided} running</span>` : ""}</td><td>${c.right}</td><td>${c.wrong}</td><td>${c.n ? pct(c.right / c.n) : "—"}</td><td>${pct(wilsonLower(c.right, c.n))}</td></tr>`).join("")
+    ? rows.map((c) => `<tr><td><a href="${EXPLORER}/address/${c.address}">${short(c.address)}</a>${account && c.address.toLowerCase() === account.toLowerCase() ? " (you)" : ""}</td><td>${c.n}${c.posted - c.n - c.voided > 0 ? ` <span class="muted">(${c.posted - c.n - c.voided} still running)</span>` : ""}</td><td>${c.right}</td><td>${c.wrong}</td><td>${c.n ? pct(c.right / c.n) : "—"}</td><td>${pct(wilsonLower(c.right, c.n))}</td></tr>`).join("")
     : `<tr><td colspan="6" class="muted">No callers yet.</td></tr>`
 }
 
