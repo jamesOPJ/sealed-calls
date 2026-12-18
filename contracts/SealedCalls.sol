@@ -1,0 +1,286 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.27;
+
+import {FHE, ebool, euint16, externalEbool, externalEuint16} from "@fhevm/solidity/lib/FHE.sol";
+import {ZamaMultiChainConfig} from "@fhevm/solidity/config/ZamaConfig.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+
+interface IAggregatorV3 {
+    function latestRoundData() external view returns (uint80, int256, uint256, uint256, uint80);
+    function getRoundData(uint80 roundId) external view returns (uint80, int256, uint256, uint256, uint80);
+}
+
+/// @title Sealed Calls: paid trading calls that are encrypted, settled under FHE, and free when wrong
+/// @notice A caller posts an encrypted call (direction and minimum move) on a Chainlink price feed and locks a bond.
+///         Buyers pay to decrypt it. At expiry the contract compares the call with the Chainlink price under FHE and
+///         reveals only whether it was right. Right: the caller is paid. Wrong: every buyer is refunded and the bond is
+///         burned. The call itself is never made public.
+/// @dev No owner, no upgrade, no admin withdrawal. Parameters are constants or set once in the constructor.
+contract SealedCalls is ZamaMultiChainConfig {
+    using SafeERC20 for IERC20;
+
+    /// @notice Targets below this move are raised to it under encryption, so trivial calls cannot pad a record.
+    uint16 public constant MIN_MOVE_BPS = 100;
+    uint64 public constant MIN_DURATION = 1 hours;
+    uint64 public constant MAX_DURATION = 30 days;
+    /// @notice A price round later than this after the moment it should describe is too stale: the call is voided.
+    uint64 public constant MAX_ROUND_DELAY = 2 hours;
+    uint256 public constant PLATFORM_FEE_BPS = 1000;
+    address public constant BURN_ADDRESS = 0x000000000000000000000000000000000000dEaD;
+
+    enum Status {
+        Open,
+        Settling,
+        Right,
+        Wrong,
+        Void
+    }
+
+    struct Call {
+        address caller;
+        address feed;
+        uint64 postedAt;
+        uint64 expiry;
+        uint128 price;
+        uint128 bond;
+        uint32 buyers;
+        Status status;
+        int256 entryPrice;
+        int256 exitPrice;
+        ebool up;
+        euint16 moveBps;
+        ebool right;
+    }
+
+    struct Record {
+        uint32 posted;
+        uint32 right;
+        uint32 wrong;
+        uint32 voided;
+    }
+
+    IERC20 public immutable usdc;
+    address public immutable treasury;
+    uint128 public immutable minBond;
+    mapping(address feed => bool) public isFeed;
+
+    Call[] private _calls;
+    mapping(uint256 id => mapping(address buyer => bool)) public hasBought;
+    mapping(uint256 id => mapping(address buyer => bool)) public refunded;
+    mapping(address caller => Record) private _records;
+    /// @notice One running call per caller per feed, so a caller cannot post both directions at once.
+    mapping(address caller => mapping(address feed => uint64)) public runningUntil;
+
+    event Posted(uint256 indexed id, address indexed caller, address indexed feed, uint64 expiry, uint128 price, uint128 bond);
+    event Bought(uint256 indexed id, address indexed buyer);
+    event Settling(uint256 indexed id, int256 entryPrice, int256 exitPrice, ebool right);
+    event Resolved(uint256 indexed id, Status status);
+    event Refunded(uint256 indexed id, address indexed buyer, uint256 amount);
+
+    error UnknownFeed();
+    error BadExpiry();
+    error ZeroPrice();
+    error CallRunning(uint64 until);
+    error NotOpen();
+    error Expired();
+    error NotExpired();
+    error OwnCall();
+    error AlreadyBought();
+    error BadRound();
+    error NotSettling();
+    error PriceAvailable();
+    error NothingToRefund();
+
+    constructor(IERC20 usdc_, address treasury_, uint128 minBond_, address[] memory feeds) {
+        usdc = usdc_;
+        treasury = treasury_;
+        minBond = minBond_;
+        for (uint256 i = 0; i < feeds.length; i++) {
+            isFeed[feeds[i]] = true;
+        }
+    }
+
+    // ------------------------------------------------------------------ caller
+
+    /// @notice Post a call. `up` and `moveBps` come encrypted with one input proof; the price feed, expiry and price
+    ///         are public. The bond is max(price, minBond) and is taken now.
+    function post(
+        address feed,
+        uint64 expiry,
+        uint128 price,
+        externalEbool up,
+        externalEuint16 moveBps,
+        bytes calldata inputProof
+    ) external returns (uint256 id) {
+        if (!isFeed[feed]) revert UnknownFeed();
+        if (expiry < block.timestamp + MIN_DURATION || expiry > block.timestamp + MAX_DURATION) revert BadExpiry();
+        if (price == 0) revert ZeroPrice();
+        uint64 until = runningUntil[msg.sender][feed];
+        if (block.timestamp < until) revert CallRunning(until);
+
+        ebool eUp = FHE.fromExternal(up, inputProof);
+        euint16 eMove = FHE.max(FHE.fromExternal(moveBps, inputProof), MIN_MOVE_BPS);
+        FHE.allowThis(eUp);
+        FHE.allowThis(eMove);
+        FHE.allow(eUp, msg.sender);
+        FHE.allow(eMove, msg.sender);
+
+        uint128 bond = price > minBond ? price : minBond;
+        id = _calls.length;
+        Call storage c = _calls.push();
+        c.caller = msg.sender;
+        c.feed = feed;
+        c.postedAt = uint64(block.timestamp);
+        c.expiry = expiry;
+        c.price = price;
+        c.bond = bond;
+        c.up = eUp;
+        c.moveBps = eMove;
+        runningUntil[msg.sender][feed] = expiry;
+        _records[msg.sender].posted += 1;
+
+        usdc.safeTransferFrom(msg.sender, address(this), bond);
+        emit Posted(id, msg.sender, feed, expiry, price, bond);
+    }
+
+    // ------------------------------------------------------------------ buyer
+
+    /// @notice Pay the price and get the right to decrypt this call. Refunded in full if the call turns out wrong.
+    function buy(uint256 id) external {
+        Call storage c = _calls[id];
+        if (c.status != Status.Open) revert NotOpen();
+        if (block.timestamp >= c.expiry) revert Expired();
+        if (msg.sender == c.caller) revert OwnCall();
+        if (hasBought[id][msg.sender]) revert AlreadyBought();
+
+        hasBought[id][msg.sender] = true;
+        c.buyers += 1;
+        FHE.allow(c.up, msg.sender);
+        FHE.allow(c.moveBps, msg.sender);
+
+        usdc.safeTransferFrom(msg.sender, address(this), c.price);
+        emit Bought(id, msg.sender);
+    }
+
+    /// @notice After a wrong or void call, send a buyer their payment back. Anyone may trigger it for any buyer.
+    function refund(uint256 id, address buyer) external {
+        Call storage c = _calls[id];
+        if (c.status != Status.Wrong && c.status != Status.Void) revert NothingToRefund();
+        if (!hasBought[id][buyer] || refunded[id][buyer]) revert NothingToRefund();
+        refunded[id][buyer] = true;
+        usdc.safeTransfer(buyer, c.price);
+        emit Refunded(id, buyer, c.price);
+    }
+
+    // ------------------------------------------------------------------ settlement (anyone)
+
+    /// @notice Step 1 after expiry. Pass the first Chainlink round after posting (entry) and the first round after
+    ///         expiry (exit); both are checked to be exactly those rounds. The comparison runs on the encrypted call and
+    ///         only its result is made publicly decryptable.
+    function settle(uint256 id, uint80 entryRound, uint80 exitRound) external {
+        Call storage c = _calls[id];
+        if (c.status != Status.Open) revert NotOpen();
+        if (block.timestamp <= c.expiry) revert NotExpired();
+
+        (int256 entry, uint256 entryAt) = _firstRoundAfter(c.feed, entryRound, c.postedAt);
+        (int256 exit, uint256 exitAt) = _firstRoundAfter(c.feed, exitRound, c.expiry);
+        bool stale = entryAt > c.postedAt + MAX_ROUND_DELAY ||
+            entryAt >= c.expiry ||
+            exitAt > c.expiry + MAX_ROUND_DELAY ||
+            entry <= 0 ||
+            exit <= 0;
+        if (stale) {
+            _void(id, c);
+            return;
+        }
+
+        uint16 upMove = exit > entry ? _bps(exit - entry, entry) : 0;
+        uint16 downMove = entry > exit ? _bps(entry - exit, entry) : 0;
+        ebool right = FHE.select(c.up, FHE.le(c.moveBps, upMove), FHE.le(c.moveBps, downMove));
+        FHE.allowThis(right);
+        FHE.makePubliclyDecryptable(right);
+
+        c.entryPrice = entry;
+        c.exitPrice = exit;
+        c.right = right;
+        c.status = Status.Settling;
+        emit Settling(id, entry, exit, right);
+    }
+
+    /// @notice Step 2: submit the decrypted result with the KMS proof. Pays the caller or burns the bond.
+    function finalize(uint256 id, bytes calldata abiEncodedResult, bytes calldata decryptionProof) external {
+        Call storage c = _calls[id];
+        if (c.status != Status.Settling) revert NotSettling();
+        bytes32[] memory handles = new bytes32[](1);
+        handles[0] = ebool.unwrap(c.right);
+        FHE.checkSignatures(handles, abiEncodedResult, decryptionProof);
+        bool isRight = abi.decode(abiEncodedResult, (bool));
+
+        Record storage r = _records[c.caller];
+        if (isRight) {
+            c.status = Status.Right;
+            r.right += 1;
+            uint256 fees = uint256(c.price) * c.buyers;
+            uint256 platformCut = (fees * PLATFORM_FEE_BPS) / 10_000;
+            if (platformCut > 0) usdc.safeTransfer(treasury, platformCut);
+            usdc.safeTransfer(c.caller, uint256(c.bond) + fees - platformCut);
+        } else {
+            c.status = Status.Wrong;
+            r.wrong += 1;
+            usdc.safeTransfer(BURN_ADDRESS, c.bond);
+        }
+        emit Resolved(id, c.status);
+    }
+
+    /// @notice If no price round arrived within MAX_ROUND_DELAY after expiry, void the call: everyone gets their money
+    ///         back and the call does not count.
+    function voidWithoutPrice(uint256 id) external {
+        Call storage c = _calls[id];
+        if (c.status != Status.Open) revert NotOpen();
+        if (block.timestamp <= uint256(c.expiry) + MAX_ROUND_DELAY) revert NotExpired();
+        (, , , uint256 latestAt, ) = IAggregatorV3(c.feed).latestRoundData();
+        if (latestAt > c.expiry) revert PriceAvailable();
+        _void(id, c);
+    }
+
+    // ------------------------------------------------------------------ views
+
+    function callCount() external view returns (uint256) {
+        return _calls.length;
+    }
+
+    function getCall(uint256 id) external view returns (Call memory) {
+        return _calls[id];
+    }
+
+    function recordOf(address caller) external view returns (Record memory) {
+        return _records[caller];
+    }
+
+    // ------------------------------------------------------------------ internal
+
+    function _void(uint256 id, Call storage c) private {
+        c.status = Status.Void;
+        _records[c.caller].voided += 1;
+        usdc.safeTransfer(c.caller, c.bond);
+        emit Resolved(id, Status.Void);
+    }
+
+    /// @dev Returns the answer of `roundId` after checking it is the first round updated strictly after `t`.
+    function _firstRoundAfter(address feed, uint80 roundId, uint256 t) private view returns (int256, uint256) {
+        (, int256 answer, , uint256 updatedAt, ) = IAggregatorV3(feed).getRoundData(roundId);
+        if (updatedAt <= t) revert BadRound();
+        // The first round of a phase has no predecessor in that phase; any other round's predecessor must be at or before t.
+        if (uint64(roundId) > 1) {
+            (, , , uint256 prevAt, ) = IAggregatorV3(feed).getRoundData(roundId - 1);
+            if (prevAt > t) revert BadRound();
+        }
+        return (answer, updatedAt);
+    }
+
+    function _bps(int256 diff, int256 base) private pure returns (uint16) {
+        uint256 v = (uint256(diff) * 10_000) / uint256(base);
+        return v > type(uint16).max ? type(uint16).max : uint16(v);
+    }
+}

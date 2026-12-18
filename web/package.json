@@ -1,0 +1,8 @@
+{
+  "name": "sealed-calls-web",
+  "private": true,
+  "type": "module",
+  "scripts": { "build": "vite build", "dev": "vite" },
+  "dependencies": { "@fhevm/sdk": "0.14.9", "viem": "2.55.19" },
+  "devDependencies": { "vite": "^6.3.5" }
+}
