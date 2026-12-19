@@ -2,140 +2,175 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sealed Calls: pay for a trading call only if it is right</title>
-<meta name="description" content="Encrypted trading calls on BNB Chain with Zama FHE. The contract checks each call against Chainlink without decrypting it. Wrong call: buyers are refunded and the caller's bond is burned.">
-<link rel="icon" href="data:,">
-<style>
-  :root { --bg:#f6f5f1; --card:#fff; --ink:#1c1c1a; --muted:#686760; --line:#e2e0d7; --accent:#3d4fb8; --ok:#23744f; --bad:#a3302b; --warn:#8a5a12; }
-  * { box-sizing:border-box; }
-  body { margin:0; font:16px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--ink); background:var(--bg); }
-  main { max-width:980px; margin:0 auto; padding:24px 18px 64px; }
-  header h1 { font-size:clamp(28px,5vw,44px); line-height:1.12; margin:18px 0 10px; }
-  header p { font-size:18px; color:var(--muted); margin:0 0 16px; max-width:760px; }
-  .tag { font-size:13px; letter-spacing:.04em; text-transform:uppercase; color:var(--accent); font-weight:650; }
-  section { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:20px; margin:18px 0; }
-  h2 { font-size:21px; margin:0 0 12px; }
-  h3 { font-size:16px; margin:16px 0 6px; }
-  .row { display:flex; flex-wrap:wrap; gap:12px; }
-  .stat { flex:1 1 150px; border:1px solid var(--line); border-radius:10px; padding:10px 12px; }
-  .stat b { display:block; font-size:21px; }
-  .stat span { color:var(--muted); font-size:13.5px; }
-  button, .btn { font:inherit; font-weight:600; padding:9px 15px; border-radius:8px; border:0; background:var(--accent); color:#fff; cursor:pointer; text-decoration:none; display:inline-block; }
-  button.secondary, .btn.secondary { background:var(--card); color:var(--ink); border:1px solid var(--line); }
-  button:disabled { opacity:.5; cursor:not-allowed; }
-  .muted { color:var(--muted); }
-  .small { font-size:14px; }
-  table { width:100%; border-collapse:collapse; font-size:14.5px; }
-  th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); vertical-align:top; overflow-wrap:anywhere; }
-  th { color:var(--muted); font-weight:600; }
-  .wrap { overflow-x:auto; }
-  .calls { display:grid; grid-template-columns:repeat(auto-fill,minmax(290px,1fr)); gap:12px; }
-  .call { border:1px solid var(--line); border-radius:10px; padding:12px 14px; display:flex; flex-direction:column; gap:6px; }
-  .call .top { display:flex; justify-content:space-between; gap:8px; align-items:baseline; }
-  .call .asset { font-weight:700; font-size:17px; }
-  .pill { font-size:12.5px; font-weight:650; padding:2px 8px; border-radius:99px; border:1px solid var(--line); white-space:nowrap; }
-  .pill.Open { color:var(--accent); border-color:var(--accent); }
-  .pill.Settling { color:var(--warn); border-color:var(--warn); }
-  .pill.Right { color:#fff; background:var(--ok); border-color:var(--ok); }
-  .pill.Wrong { color:#fff; background:var(--bad); border-color:var(--bad); }
-  .pill.Void { color:var(--muted); }
-  .sealed { font-family:ui-monospace,Menlo,monospace; background:#eef0fa; color:#2b357c; border-radius:6px; padding:6px 8px; font-size:14px; }
-  .revealed { background:#e8f3ec; color:#174d34; border-radius:6px; padding:6px 8px; font-size:14.5px; }
-  .call .actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:4px; }
-  form.post { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; align-items:end; }
-  label { display:flex; flex-direction:column; gap:4px; font-size:14px; color:var(--muted); }
-  select, input { font:inherit; padding:8px 10px; border:1px solid var(--line); border-radius:8px; background:#fff; color:var(--ink); }
-  .seg { display:flex; border:1px solid var(--line); border-radius:8px; overflow:hidden; }
-  .seg button { flex:1; border-radius:0; background:#fff; color:var(--ink); font-weight:600; }
-  .seg button.on { background:var(--accent); color:#fff; }
-  #wallet { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
-  #log { position:fixed; right:12px; bottom:12px; width:min(560px,94vw); max-height:42vh; overflow:auto; z-index:10; font-family:ui-monospace,Menlo,monospace; font-size:13px; white-space:pre-wrap; background:#1e2130; color:#e6e8f2; border-radius:10px; padding:10px 12px; display:none; box-shadow:0 6px 24px rgba(0,0,0,.25); }
-  #log .err { color:#ff9c94; }
-  .err { color:var(--bad); }
-  ol li, ul li { margin:5px 0; }
-  footer { color:var(--muted); font-size:14px; text-align:center; margin-top:26px; }
-  a { color:var(--accent); }
-</style>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Sealed Calls · follow trading calls, pay only when they are right</title>
+<meta name="description" content="Encrypted trading calls on BNB Chain with Zama FHE. Unlock a call for a small BNB price; if it never reaches its target, you get your BNB back automatically.">
+<meta name="theme-color" content="#1b1917">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='14' fill='%23d9a752'/%3E%3Cpath d='M11 14v-2a5 5 0 0 1 10 0v2' stroke='%231b1917' stroke-width='2.4' fill='none'/%3E%3Crect x='9' y='14' width='14' height='10' rx='2' fill='%231b1917'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/src/style.css">
 </head>
 <body>
-<main>
-  <header>
-    <span class="tag">BNB Chain testnet · Zama FHE · Chainlink</span>
-    <h1>Pay for a trading call only if it is right.</h1>
-    <p>Callers post encrypted calls. Buyers pay to read them. At expiry the contract checks the call against Chainlink <b>without decrypting it</b>. Wrong call: every buyer gets their money back and the caller's bond is burned. The call itself is never made public.</p>
-    <div id="wallet"><button id="connect">Connect wallet</button><span class="muted small">Read-only without a wallet. To post or buy you need MetaMask (or another browser wallet) on BSC testnet.</span></div>
-  </header>
+<header class="top">
+  <a class="brand" href="#calls" aria-label="Sealed Calls home">
+    <svg class="seal" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="14"/><path d="M11 14v-2a5 5 0 0 1 10 0v2"/><rect x="9" y="14" width="14" height="10" rx="2"/></svg>
+    <span>Sealed Calls</span>
+  </a>
+  <nav class="tabs" aria-label="Sections">
+    <a href="#calls" data-tab="calls">Calls</a>
+    <a href="#callers" data-tab="callers">Callers</a>
+    <a href="#post" data-tab="post">Post a call</a>
+    <a href="#how" data-tab="how">How it works</a>
+  </nav>
+  <button id="walletBtn" class="wallet-btn">Connect wallet</button>
+</header>
 
-  <section>
-    <h2>On-chain right now</h2>
-    <div class="row">
-      <div class="stat"><span>Calls posted</span><b id="tCalls">…</b></div>
-      <div class="stat"><span>Right / wrong</span><b id="tRw">…</b></div>
-      <div class="stat"><span>Refunded to buyers</span><b id="tRefund">…</b></div>
-      <div class="stat"><span>Bonds burned</span><b id="tBurn">…</b></div>
-      <div class="stat"><span>Chainlink now</span><b id="tPrices" style="font-size:15px">…</b></div>
+<main>
+  <!-- ============================================================ calls -->
+  <section class="view" id="view-calls">
+    <div class="intro">
+      <div class="intro-text">
+        <p class="eyebrow">BNB Chain testnet · Zama FHE · Chainlink</p>
+        <h1>Follow trading calls.<br><span>Pay only when they are right.</span></h1>
+      </div>
+      <ol class="steps">
+        <li><b>1</b><div><strong>Pick a caller</strong><span>Every call they ever posted is scored by the contract. Nothing can be deleted.</span></div></li>
+        <li><b>2</b><div><strong>Unlock a call</strong><span>Pay the price on the card in tBNB. If the call never reaches its target, you get it back automatically.</span></div></li>
+        <li><b>3</b><div><strong>Trade it yourself</strong><span>You see the direction and the target price. Act on it before the call ends.</span></div></li>
+      </ol>
+    </div>
+    <div class="kpis" id="kpis"></div>
+    <div class="toolbar">
+      <div class="chips" role="tablist" aria-label="Filter calls">
+        <button class="chip" data-filter="open">Open now</button>
+        <button class="chip" data-filter="ended">Ended</button>
+        <button class="chip" data-filter="mine">Mine</button>
+        <button class="chip" data-filter="all">All</button>
+      </div>
+      <div id="callerFilter"></div>
+    </div>
+    <div class="grid" id="callsGrid"><p class="empty">Loading calls…</p></div>
+  </section>
+
+  <!-- ============================================================ callers -->
+  <section class="view" id="view-callers" hidden>
+    <div class="section-head">
+      <h2>Callers</h2>
+      <p>Ranked by the lowest hit rate their record still supports (95% confidence), so three lucky calls do not beat a long record. Every call counts, sold or not.</p>
+    </div>
+    <div class="callers" id="callersList"></div>
+  </section>
+
+  <!-- ============================================================ post -->
+  <section class="view" id="view-post" hidden>
+    <div class="section-head">
+      <h2>Post a call</h2>
+      <p>Your direction and target are encrypted in this browser. Only people who pay can read them, and the contract judges them without decrypting.</p>
+    </div>
+    <div id="nameNudge"></div>
+    <div class="post-layout">
+      <form class="post-form" id="postForm" onsubmit="return false">
+        <fieldset>
+          <legend>Asset</legend>
+          <div class="seg" id="fAsset"></div>
+        </fieldset>
+        <fieldset>
+          <legend>Direction</legend>
+          <div class="seg dir">
+            <button type="button" class="on up" data-dir="up">▲ Up</button>
+            <button type="button" class="down" data-dir="down">▼ Down</button>
+          </div>
+        </fieldset>
+        <fieldset>
+          <legend>Moves at least</legend>
+          <div class="inline-input"><input id="fMove" type="number" min="1" max="200" step="0.1" value="1.5" inputmode="decimal"><span>%</span></div>
+          <div class="quick" data-for="fMove"><button type="button" data-v="1">1%</button><button type="button" data-v="2">2%</button><button type="button" data-v="3">3%</button><button type="button" data-v="5">5%</button></div>
+          <p class="hint">Under 1% counts as 1%.</p>
+        </fieldset>
+        <fieldset>
+          <legend>Ends in</legend>
+          <div class="seg" id="fHours">
+            <button type="button" data-h="1">1 h</button><button type="button" data-h="6">6 h</button><button type="button" data-h="24" class="on">24 h</button><button type="button" data-h="72">3 days</button><button type="button" data-h="168">7 days</button>
+          </div>
+        </fieldset>
+        <fieldset>
+          <legend>Price to unlock</legend>
+          <div class="inline-input"><input id="fPrice" type="number" min="0.0001" step="0.001" value="0.005" inputmode="decimal"><span>tBNB</span></div>
+          <div class="quick" data-for="fPrice"><button type="button" data-v="0.002">0.002</button><button type="button" data-v="0.005">0.005</button><button type="button" data-v="0.01">0.01</button></div>
+        </fieldset>
+      </form>
+      <aside class="post-summary">
+        <div class="preview" id="postPreview"></div>
+        <div class="costs" id="postCosts"></div>
+        <button id="postBtn" class="primary big" type="button">Connect wallet to post</button>
+      </aside>
     </div>
   </section>
 
-  <section>
-    <h2>Calls</h2>
-    <p class="muted small">Asset, price, bond and expiry are public. Direction and target are encrypted: only the caller and the wallets that paid can decrypt them.</p>
-    <div class="calls" id="calls"><div class="muted">Loading…</div></div>
+  <!-- ============================================================ how -->
+  <section class="view" id="view-how" hidden>
+    <div class="section-head"><h2>How it works</h2></div>
+    <div class="how">
+      <ol class="how-steps">
+        <li><strong>Post.</strong> The caller picks an asset, up or down, a minimum move and an end time. Direction and move are encrypted in the browser with Zama FHE. The caller locks a bond in BNB: the price, at least 0.002 tBNB.</li>
+        <li><strong>Unlock.</strong> A buyer pays the price in BNB. In the same transaction the contract gives that wallet the right to decrypt the call; the buyer signs one free message and reads it in the browser.</li>
+        <li><strong>Watch.</strong> Every new high and new low Chainlink price after the start goes to the contract (a keeper does it; anyone can). The contract checks under encryption whether that price reached the target and remembers it. Nobody learns the answer yet.</li>
+        <li><strong>Settle.</strong> One hour after the end, the contract combines those checks with the first price after the end and makes only one bit public: right or wrong. The answer comes with signatures from Zama's key holders, which the contract verifies.</li>
+        <li><strong>Pay out.</strong> Right: the caller gets the bond back plus what buyers paid, minus 10%. Wrong: every buyer gets their BNB back and the bond is burned. Nobody profits from a wrong call. No Chainlink price for 2 hours: everything is refunded and the call does not count.</li>
+      </ol>
+      <div class="how-cards">
+        <div class="card">
+          <h3>Rules that keep the record honest</h3>
+          <ul>
+            <li>Every call counts, sold or not; the contract keeps the score.</li>
+            <li>A move under 1% is raised to 1% inside the encryption.</li>
+            <li>One running call per asset per caller: no posting up and down at once.</li>
+            <li>The start price is the first Chainlink price after posting, so nobody can post after the market moved.</li>
+            <li>Only real Chainlink prices from the call's own window count, checked on-chain.</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>Why FHE and not commit-reveal</h3>
+          <ul>
+            <li>Commit-reveal publishes the call at the end, so anyone could copy a good caller's record for free. Here it stays sealed: the contract computes on the ciphertext.</li>
+            <li>A caller cannot hide a losing call, because there is no reveal step to skip.</li>
+            <li>Paying and getting access happen in one transaction. Nothing is sent off-chain.</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>Who sees what</h3>
+          <table>
+            <tr><td>Direction and target</td><td>The caller and each wallet that paid. Nobody else, also after the end.</td></tr>
+            <tr><td>Right or wrong</td><td>Everyone, after settlement.</td></tr>
+            <tr><td>Caller, asset, price, bond, end time, buyers, Chainlink prices</td><td>Everyone.</td></tr>
+          </table>
+        </div>
+        <div class="card">
+          <h3>Limits</h3>
+          <ul>
+            <li>Testnet only. Test BNB has no value and Chainlink's testnet prices are not market prices.</li>
+            <li>A buyer can pass a call on. The contract stops free riding on-chain, not screenshots.</li>
+            <li>Right or wrong is public; with the public high and low it hints at a settled call's direction.</li>
+            <li>A caller who submits prices from their own wallet reveals their direction; let the keeper do it.</li>
+          </ul>
+        </div>
+      </div>
+      <p class="links" id="howLinks"></p>
+    </div>
   </section>
-
-  <section>
-    <h2>Callers</h2>
-    <p class="muted small">Every call counts, sold or not, and the contract keeps the score. “At least” is the 95% lower bound on the hit rate: a few lucky calls are not a track record.</p>
-    <div class="wrap"><table><thead><tr><th>Caller</th><th>Settled</th><th>Right</th><th>Wrong</th><th>Hit rate</th><th>At least (95%)</th></tr></thead><tbody id="callers"><tr><td colspan="6" class="muted">Loading…</td></tr></tbody></table></div>
-  </section>
-
-  <section id="postSection">
-    <h2>Post a call</h2>
-    <p class="muted small">Your direction and target are encrypted in this browser before they leave it. The bond is max(price, 1 tUSDC): returned if you are right, burned if you are wrong. The call is judged on the first Chainlink price after you post against the first one after expiry.</p>
-    <form class="post" id="postForm" onsubmit="return false">
-      <label>Asset<select id="fAsset"></select></label>
-      <label>Direction<div class="seg"><button type="button" id="fUp" class="on">Up</button><button type="button" id="fDown">Down</button></div></label>
-      <label>At least (%)<input id="fMove" type="number" min="1" step="0.1" value="1.5"></label>
-      <label>Expires in<select id="fHours"><option value="1">1 hour</option><option value="2">2 hours</option><option value="6">6 hours</option><option value="24" selected>24 hours</option><option value="72">3 days</option></select></label>
-      <label>Price (tUSDC)<input id="fPrice" type="number" min="0.1" step="0.1" value="2"></label>
-      <button id="postBtn" type="button" disabled>Encrypt and post</button>
-    </form>
-    <p class="muted small" id="postNote">Connect a wallet to post.</p>
-    <div id="log"></div>
-  </section>
-
-  <section>
-    <h2>How it works</h2>
-    <ol>
-      <li><b>Post.</b> Direction (up or down) and the minimum move are encrypted with Zama FHE in your browser. A target under 1% is raised to 1% inside the encryption, so nobody can pad a record with trivial calls. One running call per asset per caller, so nobody can post both directions.</li>
-      <li><b>Buy.</b> Paying the price adds your wallet to the call's access list. You sign a permit and decrypt it in your browser.</li>
-      <li><b>Settle.</b> After expiry anyone can settle. The contract reads the two Chainlink rounds, computes “right or wrong” on the encrypted call and makes only that one bit decryptable.</li>
-      <li><b>Pay out.</b> The result comes back with the Zama KMS signatures, which the contract verifies. Right: the caller gets the fees minus 10% plus the bond. Wrong: every buyer is refunded and the bond is burned. No Chainlink price within 2 hours: everything is refunded and the call does not count.</li>
-    </ol>
-    <h3>Why FHE and not commit-reveal</h3>
-    <ul>
-      <li>With commit-reveal the caller must reveal at expiry, so the call becomes public and anyone can copy the record for free. Here the call is never published: settlement runs on the ciphertext.</li>
-      <li>The caller cannot refuse to reveal a losing call, because no reveal step exists.</li>
-      <li>Delivery is enforced by the contract: paying grants decryption rights in the same transaction. Nothing is sent off-chain.</li>
-    </ul>
-    <h3>What is public, what is not</h3>
-    <div class="wrap"><table><thead><tr><th>Data</th><th>Who can read it</th></tr></thead><tbody>
-      <tr><td>Direction and target move</td><td>The caller and each wallet that paid. Nobody else, ever, also after settlement.</td></tr>
-      <tr><td>Right or wrong</td><td>Everyone, after settlement.</td></tr>
-      <tr><td>Caller, asset, price, bond, expiry, buyers, the two Chainlink prices</td><td>Everyone.</td></tr>
-    </tbody></table></div>
-    <h3>Limits</h3>
-    <ul class="small">
-      <li>BSC testnet only, with test USDC that has no value. Chainlink's testnet prices are not market prices.</li>
-      <li>A buyer can pass a decrypted call on. The contract stops free riding on-chain, not screenshots.</li>
-      <li>Encrypting a call takes 10 to 40 seconds in the browser; decrypting about 5.</li>
-      <li>Right or wrong is public, so together with the two public prices it hints at the direction of a settled call.</li>
-    </ul>
-  </section>
-
-  <footer>Built for the BNB Privacy Hackathon (Zama track). Contract <a id="mLink" href="#">on BscScan</a>. Test USDC faucet in the wallet bar; tBNB for gas from the <a href="https://www.bnbchain.org/en/testnet-faucet">BNB Chain faucet</a>.</footer>
 </main>
+
+<footer class="foot">
+  <span>Built for the BNB Privacy Hackathon (Zama track).</span>
+  <span id="footLinks"></span>
+</footer>
+
+<div class="modal" id="modal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <button class="modal-x" id="modalX" aria-label="Close">×</button>
+    <h3 id="modalTitle"></h3>
+    <div id="modalBody"></div>
+  </div>
+</div>
 <script type="module" src="/src/main.js"></script>
 </body>
 </html>
