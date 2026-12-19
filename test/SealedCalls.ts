@@ -276,13 +276,13 @@ void describe('SealedCalls', async function () {
     const ctx = await setup();
     const call = await post(ctx, true, 200);
     await networkHelpers.time.increaseTo(call.postedAt + 40n * 60n);
-    const { entryRound, rounds } = await runWindow(ctx, call, 600, [[20, 606], [30, 613]]); // +1%, then +2.17%
-    await ctx.market.write.touch([call.id, entryRound, rounds[0]]);
-    await ctx.market.write.touch([call.id, entryRound, rounds[1]]);
+    // +1%, then +2.17% (reaches the 2% target), then a new low: a later touch must not erase the earlier hit.
+    const { entryRound, rounds } = await runWindow(ctx, call, 600, [[20, 606], [30, 613], [35, 594]]);
+    for (const r of rounds) await ctx.market.write.touch([call.id, entryRound, r]);
     const c = await ctx.market.read.getCall([call.id]);
-    assert.equal(c.touches, 2);
+    assert.equal(c.touches, 3);
     assert.equal(c.high, PRICE(613));
-    assert.equal(c.low, PRICE(600));
+    assert.equal(c.low, PRICE(594));
     await networkHelpers.time.increaseTo(call.expiry + HOUR + 60n);
     const exitRound = await pushAndId(ctx, 601, call.expiry + 300n); // back to +0.17% at expiry
     await ctx.market.write.settle([call.id, entryRound, exitRound]);
@@ -320,8 +320,9 @@ void describe('SealedCalls', async function () {
     const call = await post(ctx, true, 200);
     await networkHelpers.time.increaseTo(call.postedAt + 40n * 60n);
     const { entryRound, rounds } = await runWindow(ctx, call, 600, [[20, 610], [25, 605], [30, 610]]);
-    const beforeEntry = entryRound - 1n; // the setup round, before posting
-    await assert.rejects(ctx.market.write.touch([call.id, entryRound, beforeEntry]));
+    // A high from before posting would let a caller "prove" a touch that happened before the call existed.
+    const beforePosting = await pushAndId(ctx, 700, call.postedAt - 30n);
+    await assert.rejects(ctx.market.write.touch([call.id, entryRound, beforePosting]));
     await assert.rejects(ctx.market.write.touch([call.id, entryRound, entryRound])); // the entry itself is not after entry
     await ctx.market.write.touch([call.id, entryRound, rounds[0]]);
     await assert.rejects(ctx.market.write.touch([call.id, entryRound, rounds[1]])); // between low and high
@@ -336,7 +337,8 @@ void describe('SealedCalls', async function () {
     await ctx.market.write.touch([call.id, entryRound, lateHigh]);
 
     await networkHelpers.time.increaseTo(call.expiry + HOUR + 60n);
-    await assert.rejects(ctx.market.write.touch([call.id, entryRound, lateHigh])); // touching is closed
+    const tooLate = await pushAndId(ctx, 660, call.expiry - 30n); // a new high from the window, but after the grace period
+    await assert.rejects(ctx.market.write.touch([call.id, entryRound, tooLate])); // touching is closed
     await ctx.market.write.settle([call.id, entryRound, afterExpiry]);
     assert.equal((await ctx.market.read.getCall([call.id])).status, Status.Settling);
   });
