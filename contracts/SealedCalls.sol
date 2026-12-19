@@ -59,6 +59,10 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
         int256 high;
         int256 low;
         ebool touched;
+        // After the call is over, its content becomes public (set by finalize, or by reveal for a void call).
+        bool revealed;
+        bool revealedUp;
+        uint16 revealedMoveBps;
     }
 
     struct Record {
@@ -87,6 +91,7 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
     event Bought(uint256 indexed id, address indexed buyer);
     event Settling(uint256 indexed id, int256 entryPrice, int256 exitPrice, ebool right);
     event Touched(uint256 indexed id, uint80 roundId, int256 price);
+    event Revealed(uint256 indexed id, bool up, uint16 moveBps);
     event Resolved(uint256 indexed id, Status status);
     event Refunded(uint256 indexed id, address indexed buyer, uint256 amount);
     event PaymentHeld(address indexed account, uint256 amount);
@@ -104,6 +109,8 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
     error AlreadyBought();
     error BadRound();
     error NotSettling();
+    error NotVoid();
+    error AlreadyRevealed();
     error TooEarly();
     error TouchClosed();
     error StaleEntry();
@@ -266,6 +273,9 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
         ebool right = c.touches == 0 ? atExit : FHE.or(c.touched, atExit);
         FHE.allowThis(right);
         FHE.makePubliclyDecryptable(right);
+        // The call is over: its content stops being worth paying for, so it is opened up for everyone to check.
+        FHE.makePubliclyDecryptable(c.up);
+        FHE.makePubliclyDecryptable(c.moveBps);
 
         c.exitPrice = exit;
         c.right = right;
@@ -273,14 +283,18 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
         emit Settling(id, c.entryPrice, exit, right);
     }
 
-    /// @notice Step 2: submit the decrypted result with the KMS proof. Pays the caller or burns the bond.
-    function finalize(uint256 id, bytes calldata abiEncodedResult, bytes calldata decryptionProof) external nonReentrant {
+    /// @notice Step 2: submit the decrypted result and the decrypted call (right, up, moveBps, in that order) with the
+    ///         KMS proof. Pays the caller or burns the bond, and publishes the call so anyone can check the verdict.
+    function finalize(uint256 id, bytes calldata abiEncodedCleartexts, bytes calldata decryptionProof) external nonReentrant {
         Call storage c = _calls[id];
         if (c.status != Status.Settling) revert NotSettling();
-        bytes32[] memory handles = new bytes32[](1);
+        bytes32[] memory handles = new bytes32[](3);
         handles[0] = ebool.unwrap(c.right);
-        FHE.checkSignatures(handles, abiEncodedResult, decryptionProof);
-        bool isRight = abi.decode(abiEncodedResult, (bool));
+        handles[1] = ebool.unwrap(c.up);
+        handles[2] = euint16.unwrap(c.moveBps);
+        FHE.checkSignatures(handles, abiEncodedCleartexts, decryptionProof);
+        (bool isRight, bool up, uint16 moveBps) = abi.decode(abiEncodedCleartexts, (bool, bool, uint16));
+        _storeReveal(id, c, up, moveBps);
 
         Record storage r = _records[c.caller];
         if (isRight) {
@@ -297,6 +311,19 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
             emit Resolved(id, Status.Wrong);
             _pay(BURN_ADDRESS, c.bond);
         }
+    }
+
+    /// @notice Publish the content of a void call (up, moveBps, in that order) with the KMS proof.
+    function reveal(uint256 id, bytes calldata abiEncodedCleartexts, bytes calldata decryptionProof) external {
+        Call storage c = _calls[id];
+        if (c.status != Status.Void) revert NotVoid();
+        if (c.revealed) revert AlreadyRevealed();
+        bytes32[] memory handles = new bytes32[](2);
+        handles[0] = ebool.unwrap(c.up);
+        handles[1] = euint16.unwrap(c.moveBps);
+        FHE.checkSignatures(handles, abiEncodedCleartexts, decryptionProof);
+        (bool up, uint16 moveBps) = abi.decode(abiEncodedCleartexts, (bool, uint16));
+        _storeReveal(id, c, up, moveBps);
     }
 
     /// @notice If no price round arrived within MAX_ROUND_DELAY after expiry, void the call: everyone gets their money
@@ -347,7 +374,16 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
         return FHE.select(c.up, FHE.le(c.moveBps, upMove), FHE.le(c.moveBps, downMove));
     }
 
+    function _storeReveal(uint256 id, Call storage c, bool up, uint16 moveBps) private {
+        c.revealed = true;
+        c.revealedUp = up;
+        c.revealedMoveBps = moveBps;
+        emit Revealed(id, up, moveBps);
+    }
+
     function _void(uint256 id, Call storage c) private {
+        FHE.makePubliclyDecryptable(c.up);
+        FHE.makePubliclyDecryptable(c.moveBps);
         c.status = Status.Void;
         _records[c.caller].voided += 1;
         emit Resolved(id, Status.Void);

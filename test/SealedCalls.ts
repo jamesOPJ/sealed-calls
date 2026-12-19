@@ -72,11 +72,17 @@ void describe('SealedCalls', async function () {
     await ctx.market.write.settle([call.id, entryRound, exitRound]);
   }
 
+  // Public decryption of the result and of the call itself (right, up, moveBps), as the keeper does it.
+  async function publicDecrypt(handles: Hex[]) {
+    const res = await fhevm.client.decryptPublicValuesWithSignatures({ encryptedValues: handles });
+    return { values: res.clearValues.map((v: { value: unknown }) => v.value), args: res.checkSignaturesArgs };
+  }
+
   async function finalize(ctx: Ctx, id: bigint) {
     const c = await ctx.market.read.getCall([id]);
-    const { clearValue, checkSignaturesArgs } = await fhevm.helpers.decryptPublicBoolWithSignatures({ ebool: c.right });
-    await ctx.market.write.finalize([id, checkSignaturesArgs.abiEncodedCleartexts, checkSignaturesArgs.decryptionProof]);
-    return clearValue;
+    const { values, args } = await publicDecrypt([c.right, c.up, c.moveBps]);
+    await ctx.market.write.finalize([id, args.abiEncodedCleartexts as Hex, args.decryptionProof as Hex]);
+    return Boolean(values[0]);
   }
 
   void it('lets the caller and a paying buyer decrypt the call, and nobody else', async function () {
@@ -191,10 +197,68 @@ void describe('SealedCalls', async function () {
     const call = await post(ctx, true, 200);
     await settleWith(ctx, call, 600, 590);
     const c = await ctx.market.read.getCall([call.id]);
-    const { checkSignaturesArgs } = await fhevm.helpers.decryptPublicBoolWithSignatures({ ebool: c.right });
-    const forged = ('0x' + '0'.repeat(63) + '1') as Hex; // abi.encode(true)
-    assert.notEqual(checkSignaturesArgs.abiEncodedCleartexts, forged);
-    await assert.rejects(ctx.market.write.finalize([call.id, forged, checkSignaturesArgs.decryptionProof]));
+    const { values, args } = await publicDecrypt([c.right, c.up, c.moveBps]);
+    assert.equal(values[0], false);
+    const real = args.abiEncodedCleartexts as Hex;
+    const flipRight = ('0x' + '0'.repeat(63) + '1' + real.slice(66)) as Hex; // claim "right"
+    const flipDir = (real.slice(0, 66) + '0'.repeat(64) + real.slice(130)) as Hex; // claim "down"
+    for (const forged of [flipRight, flipDir]) {
+      assert.notEqual(forged, real);
+      await assert.rejects(ctx.market.write.finalize([call.id, forged, args.decryptionProof as Hex]));
+    }
+    // A valid proof for the result alone is not enough: the call must be published with it.
+    const only = await publicDecrypt([c.right]);
+    await assert.rejects(ctx.market.write.finalize([call.id, only.args.abiEncodedCleartexts as Hex, only.args.decryptionProof as Hex]));
+    await ctx.market.write.finalize([call.id, real, args.decryptionProof as Hex]);
+  });
+
+  void it('publishes the call once it is over, so anyone can check the verdict', async function () {
+    const ctx = await setup();
+    const call = await post(ctx, true, 250);
+    let c = await ctx.market.read.getCall([call.id]);
+    await assert.rejects(fhevm.helpers.decryptPublicUint16({ euint16: c.moveBps })); // sealed while it runs
+    assert.equal(c.revealed, false);
+    await settleWith(ctx, call, 600, 610); // +1.67% < 2.5%
+    c = await ctx.market.read.getCall([call.id]);
+    assert.equal(await fhevm.helpers.decryptPublicUint16({ euint16: c.moveBps }), 250); // anyone, after settlement
+    assert.equal(await finalize(ctx, call.id), false);
+    c = await ctx.market.read.getCall([call.id]);
+    assert.equal(c.revealed, true);
+    assert.equal(c.revealedUp, true);
+    assert.equal(c.revealedMoveBps, 250);
+
+    const small = await post(ctx, false, 5); // raised to the 1% floor, and published as such
+    await settleWith(ctx, small, 600, 590);
+    assert.equal(await finalize(ctx, small.id), true);
+    c = await ctx.market.read.getCall([small.id]);
+    assert.equal(c.revealedUp, false);
+    assert.equal(c.revealedMoveBps, 100);
+  });
+
+  void it('a void call can be published too, once', async function () {
+    const ctx = await setup();
+    const call = await post(ctx, false, 300);
+    await networkHelpers.time.increaseTo(call.expiry + 3n * HOUR);
+    const entryRound = await pushAndId(ctx, 600, call.postedAt + 300n);
+    const exitRound = await pushAndId(ctx, 700, call.expiry + 3n * HOUR); // too late: void
+    await ctx.market.write.settle([call.id, entryRound, exitRound]);
+    const c = await ctx.market.read.getCall([call.id]);
+    assert.equal(c.status, Status.Void);
+    const { args } = await publicDecrypt([c.up, c.moveBps]);
+    const real = args.abiEncodedCleartexts as Hex;
+    const forged = ('0x' + '0'.repeat(63) + '1' + real.slice(66)) as Hex; // claim "up"
+    await assert.rejects(ctx.market.write.reveal([call.id, forged, args.decryptionProof as Hex]));
+    await ctx.market.write.reveal([call.id, real, args.decryptionProof as Hex]);
+    const r = await ctx.market.read.getCall([call.id]);
+    assert.equal(r.revealed, true);
+    assert.equal(r.revealedUp, false);
+    assert.equal(r.revealedMoveBps, 300);
+    await assert.rejects(ctx.market.write.reveal([call.id, args.abiEncodedCleartexts as Hex, args.decryptionProof as Hex]));
+
+    const open = await post(ctx, true, 200);
+    const o = await ctx.market.read.getCall([open.id]);
+    await assert.rejects(ctx.market.write.reveal([open.id, args.abiEncodedCleartexts as Hex, args.decryptionProof as Hex]));
+    void o;
   });
 
   void it('voids the call and refunds everyone when the price feed is stale', async function () {

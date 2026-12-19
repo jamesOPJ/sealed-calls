@@ -3,7 +3,8 @@
 //   price since entry whenever they are new extremes. Both sides are always submitted, so touches say nothing about
 //   a call's direction.
 // - settle (after expiry + 1 h, with the first round after posting and after expiry), finalize (with the KMS-signed
-//   public decryption of the result), voidWithoutPrice, and refund for every buyer of a wrong or void call.
+//   public decryption of the result and of the call, which publishes the call), voidWithoutPrice, reveal for a void
+//   call, and refund for every buyer of a wrong or void call.
 import { readFileSync, writeFileSync, existsSync } from "node:fs"
 import { parseAbiItem } from "viem"
 import { MARKET, marketAbi, publicClient, walletFor, accountFor, getFhevm, send } from "./lib.mjs"
@@ -25,7 +26,7 @@ const wallet = walletFor(keeper)
 const log = (...a) => console.log(new Date().toISOString(), ...a)
 
 const state = existsSync(STATE) ? JSON.parse(readFileSync(STATE)) : { cursor: String(START_BLOCK), buyers: {} }
-const save = () => writeFileSync(STATE, JSON.stringify(state, null, 1))
+const save = () => writeFileSync(STATE, JSON.stringify({ ...state, done: [...done] }, null, 1))
 const MASK = (1n << 64n) - 1n
 
 // ---------------------------------------------------------------- Chainlink rounds, cached per feed
@@ -113,12 +114,21 @@ async function touchExtremes(id, c) {
   }
 }
 
+const done = new Set(state.done ?? []) // calls with nothing left to do: settled, published and refunded
+
 async function tick() {
   await syncLogs()
   const now = (await publicClient.getBlock()).timestamp
-  const count = await publicClient.readContract({ address: MARKET, abi: marketAbi, functionName: "callCount" })
-  for (let id = 0n; id < count; id++) {
-    const c = await publicClient.readContract({ address: MARKET, abi: marketAbi, functionName: "getCall", args: [id] })
+  const count = Number(await publicClient.readContract({ address: MARKET, abi: marketAbi, functionName: "callCount" }))
+  const ids = []
+  for (let i = 0; i < count; i++) if (!done.has(i)) ids.push(BigInt(i))
+  const calls = []
+  for (let k = 0; k < ids.length; k += 200) {
+    const batch = ids.slice(k, k + 200)
+    const res = await publicClient.multicall({ contracts: batch.map((id) => ({ address: MARKET, abi: marketAbi, functionName: "getCall", args: [id] })), allowFailure: false })
+    batch.forEach((id, j) => calls.push([id, res[j]]))
+  }
+  for (const [id, c] of calls) {
     const status = Status[c.status]
     try {
       if (status === "Open" && now <= c.expiry + TOUCH_GRACE) {
@@ -133,15 +143,29 @@ async function tick() {
         const r = await send(wallet, { address: MARKET, abi: marketAbi, functionName: "settle", args: [id, entryRound, exitRound] })
         log(id, "settle", r.hash, "gas", r.gasUsed)
       } else if (status === "Settling") {
-        const res = await getFhevm().decryptPublicValuesWithSignatures({ encryptedValues: [c.right] })
+        const res = await getFhevm().decryptPublicValuesWithSignatures({ encryptedValues: [c.right, c.up, c.moveBps] })
         const a = res.checkSignaturesArgs
         const r = await send(wallet, { address: MARKET, abi: marketAbi, functionName: "finalize", args: [id, a.abiEncodedCleartexts, a.decryptionProof] })
-        log(id, "finalize", res.clearValues[0].value ? "RIGHT" : "WRONG", r.hash, "gas", r.gasUsed)
+        const [right, up, move] = res.clearValues.map((v) => v.value)
+        log(id, "finalize", right ? "RIGHT" : "WRONG", `call was ${up ? "up" : "down"} ${Number(move) / 100}%`, r.hash, "gas", r.gasUsed)
+      } else if (status === "Right") {
+        done.add(Number(id))
       } else if (status === "Wrong" || status === "Void") {
-        for (const buyer of state.buyers[String(id)] ?? []) {
-          const done = await publicClient.readContract({ address: MARKET, abi: marketAbi, functionName: "refunded", args: [id, buyer] })
-          if (!done) log(id, "refund", buyer, (await send(wallet, { address: MARKET, abi: marketAbi, functionName: "refund", args: [id, buyer] })).hash)
+        if (status === "Void" && !c.revealed) {
+          const res = await getFhevm().decryptPublicValuesWithSignatures({ encryptedValues: [c.up, c.moveBps] })
+          const a = res.checkSignaturesArgs
+          log(id, "reveal", (await send(wallet, { address: MARKET, abi: marketAbi, functionName: "reveal", args: [id, a.abiEncodedCleartexts, a.decryptionProof] })).hash)
         }
+        let pending = 0
+        for (const buyer of state.buyers[String(id)] ?? []) {
+          const refunded = await publicClient.readContract({ address: MARKET, abi: marketAbi, functionName: "refunded", args: [id, buyer] })
+          if (!refunded) {
+            pending++
+            log(id, "refund", buyer, (await send(wallet, { address: MARKET, abi: marketAbi, functionName: "refund", args: [id, buyer] })).hash)
+          }
+        }
+        // Buyers are final once the call is no longer Open, so a call with every refund sent is finished.
+        if (!pending && (status === "Wrong" || c.revealed)) done.add(Number(id))
       }
     } catch (e) {
       log(id, status, "error:", String(e.shortMessage || e.message).split("\n")[0].slice(0, 200))

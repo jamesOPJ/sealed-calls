@@ -2,7 +2,7 @@
 
 **Follow trading calls. Pay only when they are right.**
 
-Callers post encrypted trading calls on BNB Chain. Buyers pay a small BNB price to read them. While a call runs, the contract checks Chainlink prices against it **without decrypting it**, using Zama FHE. If the price never reaches the target, every buyer gets their BNB back and the caller's bond is burned. The call itself is never made public, before or after.
+Callers post encrypted trading calls on BNB Chain. Buyers pay a small BNB price to read them. While a call runs, the contract checks Chainlink prices against it **without decrypting it**, using Zama FHE. If the price never reaches the target, every buyer gets their BNB back and the caller's bond is burned. The call stays sealed for exactly as long as it is worth paying for: when it settles, the contract publishes it, so anyone can check the verdict and judge the caller's record.
 
 Live demo (BSC testnet): https://sealed-calls.kubrai.xyz
 
@@ -23,11 +23,11 @@ So a caller has to keep the call secret and prove the record at the same time. T
 1. **Post.** The caller picks an asset (BNB, BTC or ETH against USD), a direction and a minimum move, an end time and a price in BNB. Direction and move are encrypted in the browser with Zama's FHE library, with one input proof. The contract raises a move under 1% to 1% inside the encryption (`FHE.max`), so trivial calls cannot pad a record, and takes a bond in BNB: max(price, 0.002 tBNB). Callers can set a unique display name (`setName`) that buyers see next to their record.
 2. **Buy.** A buyer pays the price in BNB. In the same transaction the contract grants the buyer's address access to the two ciphertexts (`FHE.allow`). The buyer signs a free permit and decrypts the call in the browser.
 3. **Touch.** While the call runs, anyone can submit a Chainlink round from its window (after the start round, up to the end) that is a new high or a new low since the start (`touch`). The contract computes on the ciphertext whether that price reached the target, `select(up, moveBps <= upMove, moveBps <= downMove)`, and ORs the encrypted result into the call. Nobody learns it yet. The keeper submits every new high and every new low, so submissions say nothing about the direction.
-4. **Settle.** One hour after the end (so late rounds from the window can still be submitted), anyone can settle with the first Chainlink round after posting (start) and the first round after the end. The contract checks both are exactly those rounds, computes `right = touched OR reached at the first round after the end`, and makes only that one bit publicly decryptable.
-5. **Pay out.** The decrypted bit comes back with the Zama KMS signatures; `finalize` verifies them with `FHE.checkSignatures`.
+4. **Settle.** One hour after the end (so late rounds from the window can still be submitted), anyone can settle with the first Chainlink round after posting (start) and the first round after the end. The contract checks both are exactly those rounds, computes `right = touched OR reached at the first round after the end`, and makes that bit and the call itself (direction and move) publicly decryptable.
+5. **Pay out and publish.** The decrypted result and call come back with the Zama KMS signatures; `finalize` verifies all three values with one `FHE.checkSignatures` and stores the call in the clear (`revealed`, `revealedUp`, `revealedMoveBps`). A proof for the result alone is refused, so a call cannot settle without being published.
    - Right: the caller gets the bond back plus what buyers paid, minus 10%.
    - Wrong: every buyer can be refunded in full (anyone can trigger it), and the bond goes to the burn address. Nobody profits from a wrong call: not the buyers (that would make it a bet), not the platform (that would reward it for wrong calls).
-   - No Chainlink round within 2 hours of posting or of the end: the call is void, everyone is refunded and it does not count.
+   - No Chainlink round within 2 hours of posting or of the end: the call is void, everyone is refunded and it does not count. Its content is published too (`reveal`).
    - Payments are pushed with a gas cap. A contract that rejects BNB (or burns gas) cannot block settlement or anyone else's refund: its payment waits in `owed` for `withdraw()`.
 
 Only the extremes matter: an up call reaches its target exactly when the highest price in the window does. Any round above the current high is accepted until the grace hour ends, so the true high can always be submitted, even late, and nobody can erase a touch that already happened.
@@ -49,15 +49,15 @@ A keeper (`scripts/keeper.mjs`) does steps 3 to 5 and the refunds automatically;
 
 ### Why FHE and not commit-reveal
 
-- With commit-reveal the caller must reveal at expiry. The call becomes public and anyone can copy the record for free. Here settlement runs on the ciphertext and the call stays sealed.
-- A caller cannot refuse to reveal a losing call, because there is no reveal step.
-- Delivery is enforced: paying grants decryption rights in the same transaction. Nothing is sent off-chain, so there is nothing to dispute.
+- With commit-reveal, the caller has to come back and reveal. A caller with a losing call simply does not, and buyers have to be sent the call off-chain while it runs. Here the caller never has to do anything after posting: the contract judges the ciphertext and publishes the call itself.
+- While the call runs, it is readable only by the wallets that paid, enforced by the access list on the ciphertext, not by anyone's promise. Paying and getting access happen in one transaction; there is nothing to dispute.
+- The verdict is checked on encrypted data during the call, and can be checked by anyone on the published data afterwards.
 
 ### What is public, what is not
 
 | Data | Who can read it |
 |---|---|
-| Direction and minimum move | The caller and each address that paid. Nobody else, also after settlement. |
+| Direction and minimum move | While the call runs: the caller and each address that paid. Once it settles: everyone. |
 | Right or wrong | Everyone, after settlement |
 | Caller, name, asset, price, bond, end time, buyer addresses, the start, high, low and end prices | Everyone |
 
@@ -98,7 +98,6 @@ The web page needs a browser wallet on BSC testnet with a little tBNB ([faucet](
 
 - Testnet only. Test BNB has no value, and Chainlink's BSC testnet prices are not market prices. Zama runs on BNB Chain testnet only for now.
 - A buyer can pass a decrypted call on. The contract stops free riding on-chain, not screenshots.
-- Right or wrong is public, so together with the public high and low it hints at the direction of a settled call.
 - A caller who submits touches from their own address reveals the direction; leave it to the keeper, which submits both sides.
 - Touches see Chainlink updates, not every trade: a spike between two updates does not count.
 - If Chainlink changes phase exactly at the first round after posting or after the end, the check that it is the *first* round is skipped (the previous round lives in another phase). Very rare.

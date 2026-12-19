@@ -30,3 +30,5 @@ scripts/keeper-state*.json
 scripts/live-call-*.json
 spike/
 web/e2e/out/
+web/dist-next/
+web-old/

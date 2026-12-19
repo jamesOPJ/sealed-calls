@@ -8,8 +8,15 @@ export default defineConfig({
   plugins: [hardhatToolboxViemPlugin, fhevmPlugin, templateTasks],
   solidity: {
     profiles: {
+      // Same optimizer settings as production, so tests run the bytecode that gets deployed.
       default: {
         version: '0.8.27',
+        settings: {
+          optimizer: {
+            enabled: true,
+            runs: 200,
+          },
+        },
       },
       production: {
         version: '0.8.27',
