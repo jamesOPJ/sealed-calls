@@ -9,13 +9,12 @@ import { createFhevmClient, setFhevmRuntimeConfig } from "@fhevm/sdk/viem"
 export const RPC = process.env.BSC_TESTNET_RPC_URL || "https://bsc-testnet.publicnode.com"
 // DEPLOYMENT_ID picks another ignition deployment folder (default chain-97); MARKET_ADDRESS overrides it outright.
 export const DEPLOY = JSON.parse(readFileSync(new URL(`../ignition/deployments/${process.env.DEPLOYMENT_ID || "chain-97"}/deployed_addresses.json`, import.meta.url)))
-export const MARKET = process.env.MARKET_ADDRESS || DEPLOY["SealedCallsRevealModule#SealedCalls"] || DEPLOY["SealedCallsBnbModule#SealedCalls"] || DEPLOY["SealedCallsModule#SealedCalls"]
-export const FEEDS = {
-  "BNB/USD": "0x2514895c72f50D8bd4B4F9b1110F0D6bD2c97526",
-  "BTC/USD": "0x5741306c21795FdCBb9b265Ea0255F499DFe515C",
-  "ETH/USD": "0x143db3CEEfbdfe5631aDD3E50f7614B6ba708BA7"
-}
+// The current deployment is SealedCallsMemeModule (Four.meme tokens, relayed price feeds, judged at expiry).
+export const MARKET = process.env.MARKET_ADDRESS || DEPLOY["SealedCallsMemeModule#SealedCalls"]
+export const REGISTRY = process.env.REGISTRY_ADDRESS || DEPLOY["SealedCallsMemeModule#FeedRegistry"]
 export const marketAbi = JSON.parse(readFileSync(new URL("../artifacts/contracts/SealedCalls.sol/SealedCalls.json", import.meta.url))).abi
+export const registryAbi = JSON.parse(readFileSync(new URL("../artifacts/contracts/feeds/FeedRegistry.sol/FeedRegistry.json", import.meta.url))).abi
+export const feedAbi = JSON.parse(readFileSync(new URL("../artifacts/contracts/feeds/RelayFeed.sol/RelayFeed.json", import.meta.url))).abi
 
 export function keyFrom(file, name) {
   const line = readFileSync(file, "utf8").split("\n").find((l) => l.startsWith(name + "="))

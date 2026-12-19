@@ -3,5 +3,7 @@
   "SealedCallsModule#TestUSDC": "0x4c1FA559a7C5855Dbc07c0e2f955d0Ec69902a01",
   "SealedCallsModule#SealedCalls": "0x9E81A4f199f8504e00BEc613cdeCdA1bE9692D9E",
   "SealedCallsBnbModule#SealedCalls": "0x06C31a98DA530d251AD3C1325179754EEB46339B",
-  "SealedCallsRevealModule#SealedCalls": "0x9E3A57e019Fbe942973BA47EE469a795e20f6aD5"
+  "SealedCallsRevealModule#SealedCalls": "0x9E3A57e019Fbe942973BA47EE469a795e20f6aD5",
+  "SealedCallsMemeModule#FeedRegistry": "0xD6dAe9A2013d162A567F28bFC50A6342518663F2",
+  "SealedCallsMemeModule#SealedCalls": "0x7aAb8EaF64c6ecD182D4C63b885d4dCa21D1b836"
 }

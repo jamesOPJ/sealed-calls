@@ -1,10 +1,7 @@
 // Settlement keeper for Sealed Calls (BSC testnet). Anyone could run this; it only calls public functions:
-// - touch: while a call runs (and up to 1 h after expiry), submit the Chainlink round with the highest and the lowest
-//   price since entry whenever they are new extremes. Both sides are always submitted, so touches say nothing about
-//   a call's direction.
-// - settle (after expiry + 1 h, with the first round after posting and after expiry), finalize (with the KMS-signed
-//   public decryption of the result and of the call, which publishes the call), voidWithoutPrice, reveal for a void
-//   call, and refund for every buyer of a wrong or void call.
+// settle (after expiry, with the first price round after posting and the first after expiry), finalize (with the
+// KMS-signed public decryption of the result and of the call, which publishes the call), voidWithoutPrice, reveal for
+// a void call, and refund for every buyer of a wrong or void call.
 import { readFileSync, writeFileSync, existsSync } from "node:fs"
 import { parseAbiItem } from "viem"
 import { MARKET, marketAbi, publicClient, walletFor, accountFor, getFhevm, send } from "./lib.mjs"
@@ -12,7 +9,6 @@ import { MARKET, marketAbi, publicClient, walletFor, accountFor, getFhevm, send 
 const START_BLOCK = BigInt(process.env.START_BLOCK || 0)
 const LOG_CHUNK = 5000n
 const STATE = new URL(`./keeper-state-${MARKET.toLowerCase()}.json`, import.meta.url)
-const TOUCH_GRACE = 3600n
 const MAX_ROUND_DELAY = 7200n
 const Status = ["Open", "Settling", "Right", "Wrong", "Void"]
 const feedAbi = [
@@ -92,28 +88,6 @@ async function syncLogs() {
   save()
 }
 
-// ---------------------------------------------------------------- per call
-
-async function touchExtremes(id, c) {
-  const entryRound = await firstRoundAfter(c.feed, c.postedAt)
-  if (!entryRound) return
-  const [entry] = await roundsBetween(c.feed, entryRound, entryRound)
-  if (!entry || entry.at > c.postedAt + MAX_ROUND_DELAY || entry.at >= c.expiry) return // stale entry: settlement voids it
-  const latest = await latestRound(c.feed)
-  if ((latest.id >> 64n) !== (entryRound >> 64n)) return // phase change: leave it to settlement
-  const window = (await roundsBetween(c.feed, entryRound + 1n, latest.id)).filter((r) => r.at > entry.at && r.at <= c.expiry && r.price > 0n)
-  if (!window.length) return
-  const high = c.entryAt ? c.high : entry.price
-  const low = c.entryAt ? c.low : entry.price
-  const max = window.reduce((a, b) => (b.price > a.price ? b : a))
-  const min = window.reduce((a, b) => (b.price < a.price ? b : a))
-  for (const [side, r, better] of [["high", max, max.price > high], ["low", min, min.price < low]]) {
-    if (!better) continue
-    const tx = await send(wallet, { address: MARKET, abi: marketAbi, functionName: "touch", args: [id, entryRound, r.id] })
-    log(id, "touch", side, String(r.price), "round", String(r.id & MASK), tx.hash, "gas", tx.gasUsed)
-  }
-}
-
 const done = new Set(state.done ?? []) // calls with nothing left to do: settled, published and refunded
 
 async function tick() {
@@ -131,9 +105,7 @@ async function tick() {
   for (const [id, c] of calls) {
     const status = Status[c.status]
     try {
-      if (status === "Open" && now <= c.expiry + TOUCH_GRACE) {
-        await touchExtremes(id, c)
-      } else if (status === "Open") {
+      if (status === "Open" && now > c.expiry) {
         const exitRound = await firstRoundAfter(c.feed, c.expiry)
         if (!exitRound) {
           if (now > c.expiry + MAX_ROUND_DELAY) log(id, "voidWithoutPrice", (await send(wallet, { address: MARKET, abi: marketAbi, functionName: "voidWithoutPrice", args: [id] })).hash)

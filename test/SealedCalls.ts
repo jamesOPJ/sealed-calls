@@ -5,16 +5,18 @@ import { network } from 'hardhat';
 import { getAddress, parseEther, type Hex } from 'viem';
 
 const BNB = (n: number) => parseEther(String(n));
-const PRICE = (n: number) => BigInt(Math.round(n * 1e8));
+// Feed prices have 18 decimals (BNB per token); tests use round numbers, only ratios matter.
+const PRICE = (n: number) => BigInt(Math.round(n * 1e6)) * 10n ** 12n;
 const HOUR = 3600n;
 const MIN_BOND = BNB(0.002);
 const BURN = getAddress('0x000000000000000000000000000000000000dEaD');
+const TOKEN = getAddress('0x00000000000000000000000000000000004c4444'); // a mainnet Four.meme token address
 const Status = { Open: 0, Settling: 1, Right: 2, Wrong: 3, Void: 4 } as const;
 
 void describe('SealedCalls', async function () {
   const connection = await network.create();
   const { fhevm, viem, networkHelpers } = connection;
-  const [, caller, buyerA, buyerB, outsider, treasury] = await viem.getWalletClients();
+  const [relayer, caller, buyerA, buyerB, outsider, treasury] = await viem.getWalletClients();
   const publicClient = await viem.getPublicClient();
   const balance = (address: Hex) => publicClient.getBalance({ address });
 
@@ -22,11 +24,12 @@ void describe('SealedCalls', async function () {
     (typeof v === 'string' ? v : ((v as { bytes32Hex?: string }).bytes32Hex ?? (v as { handle?: string }).handle)) as Hex;
 
   async function setup() {
-    const feed = await viem.deployContract('MockAggregator');
-    const market = await viem.deployContract('SealedCalls', [treasury.account.address, MIN_BOND, [feed.address]]);
-    const now = BigInt(await networkHelpers.time.latest());
-    await feed.write.push([PRICE(600), now - 60n]);
-    return { feed, market };
+    const registry = await viem.deployContract('FeedRegistry', [relayer.account.address]);
+    await registry.write.createFeed([TOKEN, 'MEME']);
+    const feed = await viem.getContractAt('RelayFeed', await registry.read.feedOf([TOKEN]));
+    const market = await viem.deployContract('SealedCalls', [treasury.account.address, MIN_BOND, registry.address]);
+    await feed.write.push([PRICE(600), 1n]); // a price from before any call
+    return { registry, feed, market };
   }
   type Ctx = Awaited<ReturnType<typeof setup>>;
   type PostedCall = { id: bigint; postedAt: bigint; expiry: bigint };
@@ -58,17 +61,18 @@ void describe('SealedCalls', async function () {
     return { id, postedAt: c.postedAt, expiry };
   }
 
-  async function pushAndId(ctx: Ctx, answer: number, at: bigint): Promise<bigint> {
-    await ctx.feed.write.push([PRICE(answer), at]);
-    return (1n << 64n) | (await ctx.feed.read.latestAggregatorRound());
+  // The relayer pushes a round at (about) time `at`; returns its round id.
+  async function pushAt(ctx: Ctx, answer: number, at: bigint): Promise<bigint> {
+    const now = BigInt(await networkHelpers.time.latest());
+    if (at > now) await networkHelpers.time.increaseTo(at);
+    await ctx.feed.write.push([PRICE(answer), 1n]);
+    return ctx.feed.read.latestRound();
   }
 
-  // Pushes an entry round 5 minutes after posting and an exit round 5 minutes after expiry, then settles once the
-  // touch grace period (1 hour after expiry) is over.
+  // Start round 5 minutes after posting, end round 5 minutes after expiry, then settle.
   async function settleWith(ctx: Ctx, call: PostedCall, entry: number, exit: number) {
-    await networkHelpers.time.increaseTo(call.expiry + HOUR + 60n);
-    const entryRound = await pushAndId(ctx, entry, call.postedAt + 300n);
-    const exitRound = await pushAndId(ctx, exit, call.expiry + 300n);
+    const entryRound = await pushAt(ctx, entry, call.postedAt + 300n);
+    const exitRound = await pushAt(ctx, exit, call.expiry + 300n);
     await ctx.market.write.settle([call.id, entryRound, exitRound]);
   }
 
@@ -85,17 +89,59 @@ void describe('SealedCalls', async function () {
     return Boolean(values[0]);
   }
 
+  // User decryption permits start at the wall clock; keep the chain clock ahead of it so a slow run cannot make the
+  // permit look like it starts in the future.
+  async function chainAhead() {
+    await networkHelpers.time.increase(60);
+  }
+
+  // ---------------------------------------------------------------- price feeds
+
+  void it('only the relayer creates feeds and pushes prices; calls only on registered feeds', async function () {
+    const ctx = await setup();
+    assert.equal(await ctx.registry.read.isFeed([ctx.feed.address]), true);
+    assert.equal(await ctx.feed.read.token(), TOKEN);
+    await assert.rejects(ctx.registry.write.createFeed([TOKEN, 'AGAIN'])); // one feed per token
+    await assert.rejects(ctx.registry.write.createFeed([BURN, 'X'], { account: outsider.account }));
+    await assert.rejects(ctx.feed.write.push([PRICE(1), 1n], { account: outsider.account }));
+    await assert.rejects(ctx.feed.write.push([0n, 1n])); // no zero or negative prices
+    await assert.rejects(ctx.registry.write.requestFeed([TOKEN], { account: outsider.account })); // already exists
+    await ctx.registry.write.requestFeed([BURN], { account: outsider.account }); // anyone can ask for a new token
+
+    // A feed made outside the registry is not accepted, even with the same interface.
+    const stray = await viem.deployContract('RelayFeed', [relayer.account.address, TOKEN, 'MEME']);
+    await stray.write.push([PRICE(600), 1n]);
+    const now = BigInt(await networkHelpers.time.latest());
+    const enc = await encryptCall(ctx.market.address, caller.account.address, true, 200);
+    await assert.rejects(
+      ctx.market.write.post([stray.address, now + 2n * HOUR, BNB(0.01), enc.up, enc.move, enc.inputProof], { account: caller.account, value: BNB(0.01) }),
+    );
+
+    // Rounds are numbered from 1, keep the mainnet block they were read at, and cannot be read past the end.
+    const [id, answer] = await ctx.feed.read.latestRoundData();
+    assert.equal(id, 1n);
+    assert.equal(answer, PRICE(600));
+    await ctx.feed.write.push([PRICE(601), 48_000_000n]);
+    assert.equal(await ctx.feed.read.sourceBlockOf([2n]), 48_000_000n);
+    await assert.rejects(ctx.feed.read.getRoundData([3n]));
+    await assert.rejects(ctx.feed.read.getRoundData([0n]));
+  });
+
+  // ---------------------------------------------------------------- access
+
   void it('lets the caller and a paying buyer decrypt the call, and nobody else', async function () {
     const ctx = await setup();
     const call = await post(ctx, true, 250);
     const c = await ctx.market.read.getCall([call.id]);
     const as = (user: Hex) => ({ contractAddress: ctx.market.address, userAddress: user });
+    await chainAhead();
 
     assert.equal(await fhevm.helpers.decryptBool({ ebool: c.up, ...as(caller.account.address) }), true);
     assert.equal(await fhevm.helpers.decryptUint16({ euint16: c.moveBps, ...as(caller.account.address) }), 250);
     await assert.rejects(fhevm.helpers.decryptUint16({ euint16: c.moveBps, ...as(outsider.account.address) }));
 
     await ctx.market.write.buy([call.id], { account: buyerA.account, value: BNB(0.01) });
+    await chainAhead();
     assert.equal(await fhevm.helpers.decryptUint16({ euint16: c.moveBps, ...as(buyerA.account.address) }), 250);
     await assert.rejects(fhevm.helpers.decryptUint16({ euint16: c.moveBps, ...as(outsider.account.address) }));
   });
@@ -104,6 +150,7 @@ void describe('SealedCalls', async function () {
     const ctx = await setup();
     const call = await post(ctx, true, 5);
     const c = await ctx.market.read.getCall([call.id]);
+    await chainAhead();
     assert.equal(
       await fhevm.helpers.decryptUint16({ euint16: c.moveBps, contractAddress: ctx.market.address, userAddress: caller.account.address }),
       100,
@@ -124,6 +171,8 @@ void describe('SealedCalls', async function () {
     await ctx.market.write.buy([0n], { account: buyerA.account, value: BNB(0.01) });
     assert.equal(await balance(ctx.market.address), BNB(0.02));
   });
+
+  // ---------------------------------------------------------------- verdicts and money
 
   void it('right call: caller gets the fees minus 10% plus the bond back', async function () {
     const ctx = await setup();
@@ -164,6 +213,16 @@ void describe('SealedCalls', async function () {
     assert.deepEqual(await ctx.market.read.recordOf([caller.account.address]), { posted: 1, right: 0, wrong: 1, voided: 0 });
   });
 
+  void it('is judged only at the end: a price that passed the target and fell back makes the call wrong', async function () {
+    const ctx = await setup();
+    const call = await post(ctx, true, 200);
+    const entryRound = await pushAt(ctx, 600, call.postedAt + 300n);
+    await pushAt(ctx, 660, call.postedAt + 1800n); // +10% on the way
+    const exitRound = await pushAt(ctx, 603, call.expiry + 300n); // +0.5% at the end
+    await ctx.market.write.settle([call.id, entryRound, exitRound]);
+    assert.equal(await finalize(ctx, call.id), false);
+  });
+
   void it('down call is judged on the fall, and an unsold wrong call still counts and burns the minimum bond', async function () {
     const ctx = await setup();
     const right = await post(ctx, false, 150, BNB(0.001));
@@ -178,21 +237,24 @@ void describe('SealedCalls', async function () {
     assert.deepEqual(await ctx.market.read.recordOf([caller.account.address]), { posted: 2, right: 1, wrong: 1, voided: 0 });
   });
 
-  void it('rejects a settlement round that is not the first one after expiry', async function () {
+  void it('rejects settlement rounds that are not the first after posting and after expiry', async function () {
     const ctx = await setup();
     const call = await post(ctx, true, 200);
-    await networkHelpers.time.increaseTo(call.expiry + HOUR + 60n);
-    const entryRound = await pushAndId(ctx, 600, call.postedAt + 300n);
-    const firstExit = await pushAndId(ctx, 650, call.expiry + 300n);
-    const laterExit = await pushAndId(ctx, 700, call.expiry + 600n);
+    const entryRound = await pushAt(ctx, 600, call.postedAt + 300n);
+    const laterEntry = await pushAt(ctx, 610, call.postedAt + 600n);
+    await assert.rejects(ctx.market.write.settle([call.id, entryRound, entryRound])); // not expired yet
+    const firstExit = await pushAt(ctx, 650, call.expiry + 300n);
+    const laterExit = await pushAt(ctx, 700, call.expiry + 600n);
 
     await assert.rejects(ctx.market.write.settle([call.id, entryRound, laterExit]));
-    await assert.rejects(ctx.market.write.settle([call.id, entryRound, entryRound]));
+    await assert.rejects(ctx.market.write.settle([call.id, laterEntry, firstExit]));
+    await assert.rejects(ctx.market.write.settle([call.id, entryRound, laterEntry])); // before expiry
+    await assert.rejects(ctx.market.write.settle([call.id, 1n, firstExit])); // from before posting
     await ctx.market.write.settle([call.id, entryRound, firstExit]);
     assert.equal((await ctx.market.read.getCall([call.id])).status, Status.Settling);
   });
 
-  void it('rejects a forged result', async function () {
+  void it('rejects a forged result or a result without the call', async function () {
     const ctx = await setup();
     const call = await post(ctx, true, 200);
     await settleWith(ctx, call, 600, 590);
@@ -206,6 +268,9 @@ void describe('SealedCalls', async function () {
       assert.notEqual(forged, real);
       await assert.rejects(ctx.market.write.finalize([call.id, forged, args.decryptionProof as Hex]));
     }
+    // The call is decryptable now, but publishing it on its own is only for void calls.
+    const callOnly = await publicDecrypt([c.up, c.moveBps]);
+    await assert.rejects(ctx.market.write.reveal([call.id, callOnly.args.abiEncodedCleartexts as Hex, callOnly.args.decryptionProof as Hex]));
     // A valid proof for the result alone is not enough: the call must be published with it.
     const only = await publicDecrypt([c.right]);
     await assert.rejects(ctx.market.write.finalize([call.id, only.args.abiEncodedCleartexts as Hex, only.args.decryptionProof as Hex]));
@@ -226,6 +291,8 @@ void describe('SealedCalls', async function () {
     assert.equal(c.revealed, true);
     assert.equal(c.revealedUp, true);
     assert.equal(c.revealedMoveBps, 250);
+    assert.equal(c.entryPrice, PRICE(600));
+    assert.equal(c.exitPrice, PRICE(610));
 
     const small = await post(ctx, false, 5); // raised to the 1% floor, and published as such
     await settleWith(ctx, small, 600, 590);
@@ -235,68 +302,51 @@ void describe('SealedCalls', async function () {
     assert.equal(c.revealedMoveBps, 100);
   });
 
-  void it('a void call can be published too, once', async function () {
+  // ---------------------------------------------------------------- void
+
+  void it('voids the call and refunds everyone when the end price is stale; the void call is published once', async function () {
     const ctx = await setup();
-    const call = await post(ctx, false, 300);
-    await networkHelpers.time.increaseTo(call.expiry + 3n * HOUR);
-    const entryRound = await pushAndId(ctx, 600, call.postedAt + 300n);
-    const exitRound = await pushAndId(ctx, 700, call.expiry + 3n * HOUR); // too late: void
+    const call = await post(ctx, false, 300, BNB(0.01));
+    await ctx.market.write.buy([call.id], { account: buyerA.account, value: BNB(0.01) });
+    const callerBefore = await balance(caller.account.address);
+    const entryRound = await pushAt(ctx, 600, call.postedAt + 300n);
+    const exitRound = await pushAt(ctx, 700, call.expiry + 3n * HOUR); // 3 h after expiry: too late
+    await assert.rejects(ctx.market.write.voidWithoutPrice([call.id])); // a price exists: settle decides, not voidWithoutPrice
     await ctx.market.write.settle([call.id, entryRound, exitRound]);
+
     const c = await ctx.market.read.getCall([call.id]);
     assert.equal(c.status, Status.Void);
+    assert.equal(await balance(caller.account.address), callerBefore + BNB(0.01));
+    await ctx.market.write.refund([call.id, buyerA.account.address]);
+    assert.equal(await balance(ctx.market.address), 0n);
+    assert.deepEqual(await ctx.market.read.recordOf([caller.account.address]), { posted: 1, right: 0, wrong: 0, voided: 1 });
+
     const { args } = await publicDecrypt([c.up, c.moveBps]);
     const real = args.abiEncodedCleartexts as Hex;
     const forged = ('0x' + '0'.repeat(63) + '1' + real.slice(66)) as Hex; // claim "up"
     await assert.rejects(ctx.market.write.reveal([call.id, forged, args.decryptionProof as Hex]));
     await ctx.market.write.reveal([call.id, real, args.decryptionProof as Hex]);
     const r = await ctx.market.read.getCall([call.id]);
-    assert.equal(r.revealed, true);
-    assert.equal(r.revealedUp, false);
-    assert.equal(r.revealedMoveBps, 300);
-    await assert.rejects(ctx.market.write.reveal([call.id, args.abiEncodedCleartexts as Hex, args.decryptionProof as Hex]));
+    assert.deepEqual([r.revealed, r.revealedUp, r.revealedMoveBps], [true, false, 300]);
+    await assert.rejects(ctx.market.write.reveal([call.id, real, args.decryptionProof as Hex]));
 
     const open = await post(ctx, true, 200);
-    const o = await ctx.market.read.getCall([open.id]);
-    await assert.rejects(ctx.market.write.reveal([open.id, args.abiEncodedCleartexts as Hex, args.decryptionProof as Hex]));
-    void o;
+    await assert.rejects(ctx.market.write.reveal([open.id, real, args.decryptionProof as Hex]));
   });
 
-  void it('voids the call and refunds everyone when the price feed is stale', async function () {
-    const ctx = await setup();
-    const call = await post(ctx, true, 200, BNB(0.01));
-    await ctx.market.write.buy([call.id], { account: buyerA.account, value: BNB(0.01) });
-    const callerBefore = await balance(caller.account.address);
-
-    await networkHelpers.time.increaseTo(call.expiry + 3n * HOUR);
-    const entryRound = await pushAndId(ctx, 600, call.postedAt + 300n);
-    const exitRound = await pushAndId(ctx, 700, call.expiry + 3n * HOUR); // 3h after expiry: too late
-    await ctx.market.write.settle([call.id, entryRound, exitRound]);
-
-    assert.equal((await ctx.market.read.getCall([call.id])).status, Status.Void);
-    assert.equal(await balance(caller.account.address), callerBefore + BNB(0.01));
-    await ctx.market.write.refund([call.id, buyerA.account.address]);
-    assert.equal(await balance(ctx.market.address), 0n);
-    assert.deepEqual(await ctx.market.read.recordOf([caller.account.address]), { posted: 1, right: 0, wrong: 0, voided: 1 });
-  });
-
-  void it('voids the call when the start price came too late', async function () {
-    // First Chainlink round 3 hours after posting (limit 2 h): touching is refused and settlement voids the call.
+  void it('voids the call when the start price came too late or only after the end', async function () {
+    // First round 3 hours after posting (limit 2 h).
     let ctx = await setup();
     let call = await post(ctx, true, 200, BNB(0.01), 5n);
-    await networkHelpers.time.increaseTo(call.postedAt + 3n * HOUR + 600n);
-    const lateEntry = await pushAndId(ctx, 600, call.postedAt + 3n * HOUR);
-    const high = await pushAndId(ctx, 650, call.postedAt + 3n * HOUR + 300n);
-    await assert.rejects(ctx.market.write.touch([call.id, lateEntry, high]));
-    await networkHelpers.time.increaseTo(call.expiry + HOUR + 60n);
-    let exitRound = await pushAndId(ctx, 650, call.expiry + 300n);
+    const lateEntry = await pushAt(ctx, 600, call.postedAt + 3n * HOUR);
+    let exitRound = await pushAt(ctx, 650, call.expiry + 300n);
     await ctx.market.write.settle([call.id, lateEntry, exitRound]);
     assert.equal((await ctx.market.read.getCall([call.id])).status, Status.Void);
 
     // No round at all between posting and the end: the first round after posting is after the end.
     ctx = await setup();
     call = await post(ctx, true, 200, BNB(0.01), 1n);
-    await networkHelpers.time.increaseTo(call.expiry + HOUR + 60n);
-    exitRound = await pushAndId(ctx, 650, call.expiry + 300n);
+    exitRound = await pushAt(ctx, 650, call.expiry + 300n);
     await ctx.market.write.settle([call.id, exitRound, exitRound]);
     assert.equal((await ctx.market.read.getCall([call.id])).status, Status.Void);
   });
@@ -324,10 +374,10 @@ void describe('SealedCalls', async function () {
     await hostileCaller.write.setMode([2]); // burns all gas on receive
     await hostileBuyer.write.setMode([1]); // reverts on receive
 
-    // Stale exit price: the call is voided and the hostile caller's bond cannot be pushed.
-    await networkHelpers.time.increaseTo(expiry + 3n * HOUR);
-    const entryRound = await pushAndId(ctx, 600, now + 300n);
-    const exitRound = await pushAndId(ctx, 650, expiry + 3n * HOUR);
+    // Stale end price: the call is voided and the hostile caller's bond cannot be pushed.
+    const postedAt = (await ctx.market.read.getCall([0n])).postedAt;
+    const entryRound = await pushAt(ctx, 600, postedAt + 300n);
+    const exitRound = await pushAt(ctx, 650, expiry + 3n * HOUR);
     const settleTx = await ctx.market.write.settle([0n, entryRound, exitRound]);
     const { gasUsed } = await publicClient.getTransactionReceipt({ hash: settleTx });
     assert.ok(gasUsed < 500_000n, `settling cost ${gasUsed} gas: a hostile recipient must not make it expensive`);
@@ -348,98 +398,7 @@ void describe('SealedCalls', async function () {
     await assert.rejects(hostileBuyer.write.withdraw());
   });
 
-  // ---------------------------------------------------------------- touch counts
-
-  // Entry round 5 minutes after posting, then rounds at the given minutes after posting; touches each in order.
-  async function runWindow(ctx: Ctx, call: PostedCall, entry: number, path: Array<[number, number]>) {
-    const entryRound = await pushAndId(ctx, entry, call.postedAt + 300n);
-    const rounds: bigint[] = [];
-    for (const [minute, price] of path) rounds.push(await pushAndId(ctx, price, call.postedAt + BigInt(minute) * 60n));
-    return { entryRound, rounds };
-  }
-
-  void it('touch counts: an up call that reached the target before expiry is right even if the price fell back', async function () {
-    const ctx = await setup();
-    const call = await post(ctx, true, 200);
-    await networkHelpers.time.increaseTo(call.postedAt + 40n * 60n);
-    // +1%, then +2.17% (reaches the 2% target), then a new low: a later touch must not erase the earlier hit.
-    const { entryRound, rounds } = await runWindow(ctx, call, 600, [[20, 606], [30, 613], [35, 594]]);
-    for (const r of rounds) await ctx.market.write.touch([call.id, entryRound, r]);
-    const c = await ctx.market.read.getCall([call.id]);
-    assert.equal(c.touches, 3);
-    assert.equal(c.high, PRICE(613));
-    assert.equal(c.low, PRICE(594));
-    await networkHelpers.time.increaseTo(call.expiry + HOUR + 60n);
-    const exitRound = await pushAndId(ctx, 601, call.expiry + 300n); // back to +0.17% at expiry
-    await ctx.market.write.settle([call.id, entryRound, exitRound]);
-    assert.equal(await finalize(ctx, call.id), true);
-  });
-
-  void it('touch counts: a down call is right when a new low reached the target', async function () {
-    const ctx = await setup();
-    const call = await post(ctx, false, 150);
-    await networkHelpers.time.increaseTo(call.postedAt + 40n * 60n);
-    const { entryRound, rounds } = await runWindow(ctx, call, 600, [[20, 610], [30, 590]]); // high, then -1.67%
-    await ctx.market.write.touch([call.id, entryRound, rounds[0]]);
-    await ctx.market.write.touch([call.id, entryRound, rounds[1]]);
-    await networkHelpers.time.increaseTo(call.expiry + HOUR + 60n);
-    const exitRound = await pushAndId(ctx, 605, call.expiry + 300n);
-    await ctx.market.write.settle([call.id, entryRound, exitRound]);
-    assert.equal(await finalize(ctx, call.id), true);
-  });
-
-  void it('touch counts: touches that never reach the target leave the call wrong', async function () {
-    const ctx = await setup();
-    const call = await post(ctx, true, 200);
-    await networkHelpers.time.increaseTo(call.postedAt + 40n * 60n);
-    const { entryRound, rounds } = await runWindow(ctx, call, 600, [[20, 611], [30, 590]]); // +1.83% high, a low
-    await ctx.market.write.touch([call.id, entryRound, rounds[0]]);
-    await ctx.market.write.touch([call.id, entryRound, rounds[1]]);
-    await networkHelpers.time.increaseTo(call.expiry + HOUR + 60n);
-    const exitRound = await pushAndId(ctx, 608, call.expiry + 300n);
-    await ctx.market.write.settle([call.id, entryRound, exitRound]);
-    assert.equal(await finalize(ctx, call.id), false);
-  });
-
-  void it('touch accepts only new highs or lows inside the window, and settlement waits for the grace period', async function () {
-    const ctx = await setup();
-    const call = await post(ctx, true, 200);
-    await networkHelpers.time.increaseTo(call.postedAt + 40n * 60n);
-    const { entryRound, rounds } = await runWindow(ctx, call, 600, [[20, 610], [25, 605], [30, 610]]);
-    // A high from before posting would let a caller "prove" a touch that happened before the call existed.
-    const beforePosting = await pushAndId(ctx, 700, call.postedAt - 30n);
-    await assert.rejects(ctx.market.write.touch([call.id, entryRound, beforePosting]));
-    await assert.rejects(ctx.market.write.touch([call.id, entryRound, entryRound])); // the entry itself is not after entry
-    await ctx.market.write.touch([call.id, entryRound, rounds[0]]);
-    await assert.rejects(ctx.market.write.touch([call.id, entryRound, rounds[1]])); // between low and high
-    await assert.rejects(ctx.market.write.touch([call.id, entryRound, rounds[2]])); // equal to the high
-    await assert.rejects(ctx.market.write.touch([call.id, entryRound, rounds[0]])); // twice
-
-    await networkHelpers.time.increaseTo(call.expiry + 600n);
-    const afterExpiry = await pushAndId(ctx, 700, call.expiry + 300n);
-    await assert.rejects(ctx.market.write.touch([call.id, entryRound, afterExpiry])); // outside the window
-    await assert.rejects(ctx.market.write.settle([call.id, entryRound, afterExpiry])); // too early: grace period
-    const lateHigh = await pushAndId(ctx, 650, call.expiry - 60n); // a round from the window submitted late
-    await ctx.market.write.touch([call.id, entryRound, lateHigh]);
-
-    await networkHelpers.time.increaseTo(call.expiry + HOUR + 60n);
-    const tooLate = await pushAndId(ctx, 660, call.expiry - 30n); // a new high from the window, but after the grace period
-    await assert.rejects(ctx.market.write.touch([call.id, entryRound, tooLate])); // touching is closed
-    await ctx.market.write.settle([call.id, entryRound, afterExpiry]);
-    assert.equal((await ctx.market.read.getCall([call.id])).status, Status.Settling);
-  });
-
-  void it('touch fixes the entry round once and refuses a wrong entry round', async function () {
-    const ctx = await setup();
-    const call = await post(ctx, true, 200);
-    await networkHelpers.time.increaseTo(call.postedAt + 40n * 60n);
-    const { entryRound, rounds } = await runWindow(ctx, call, 600, [[20, 606], [30, 612]]);
-    await assert.rejects(ctx.market.write.touch([call.id, rounds[0], rounds[1]])); // not the first round after posting
-    await ctx.market.write.touch([call.id, entryRound, rounds[0]]);
-    const c = await ctx.market.read.getCall([call.id]);
-    assert.equal(c.entryPrice, PRICE(600));
-    assert.ok(c.entryAt > call.postedAt);
-  });
+  // ---------------------------------------------------------------- names and limits
 
   void it('names: set, unique ignoring case, renaming frees the old one, bad names refused', async function () {
     const ctx = await setup();

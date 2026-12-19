@@ -2,9 +2,10 @@
 // Usage:
 //   node e2e/browser-e2e.cjs shot                                   screenshots, no wallet (desktop + phone)
 //   node e2e/browser-e2e.cjs name   <keyfile> <NAME> <newName>
-//   node e2e/browser-e2e.cjs post   <keyfile> <NAME> <BNB|BTC|ETH> <up|down> <pct> <hours> <price>
+//   node e2e/browser-e2e.cjs post   <keyfile> <NAME> <token symbol> <up|down> <pct> <hours> <price>
 //   node e2e/browser-e2e.cjs unlock <keyfile> <NAME> <callId>
 //   node e2e/browser-e2e.cjs reveal <keyfile> <NAME> <callId>
+//   node e2e/browser-e2e.cjs trade  <keyfile> <NAME> <callId>         (reads the estimate; never buys)
 const fs = require("fs")
 const path = require("path")
 const puppeteer = require(process.env.PUPPETEER_PATH || "puppeteer")
@@ -138,8 +139,11 @@ const waitModal = (page, re, ms = 300000) =>
       } else if (mode === "post") {
         const [asset, dir, pct, hours, price] = rest
         await page.goto(SITE + "#post", { waitUntil: "networkidle0" })
-        await page.waitForFunction(() => document.querySelectorAll("#fAsset button").length > 0)
-        await page.evaluate((a) => [...document.querySelectorAll("#fAsset button")].find((b) => b.textContent.startsWith(a)).click(), asset)
+        await page.type("#fTokenSearch", asset)
+        // Wait until the results show this token, so a stale list is never clicked.
+        await page.waitForFunction((a) => [...document.querySelectorAll(".token-opt b")].some((b) => b.textContent === a), { timeout: 20000 }, asset)
+        await page.evaluate((a) => [...document.querySelectorAll(".token-opt")].find((o) => o.querySelector("b").textContent === a).click(), asset)
+        await page.waitForSelector(".picked", { timeout: 10000 })
         await page.click(`[data-dir="${dir}"]`)
         await page.click(`[data-h="${hours}"]`)
         for (const [id, v] of [["#fMove", pct], ["#fPrice", price]]) {
@@ -158,6 +162,16 @@ const waitModal = (page, re, ms = 300000) =>
         await page.screenshot({ path: `${OUT}/unlock-confirm-${stamp}.png` })
         await page.click("#payBtn")
         await Promise.race([waitModal(page, /AT LEAST/), page.waitForSelector("#psMsg.bad", { timeout: 300000 })])
+      } else if (mode === "trade") {
+        // Opens the trade window after decrypting, reads the mainnet estimate, and never presses Buy (real BNB).
+        const [id] = rest
+        await page.evaluate(() => document.querySelector('[data-status="all"]').click())
+        await page.waitForSelector(`[data-reveal="${id}"]`, { timeout: 30000 })
+        await page.click(`[data-reveal="${id}"]`)
+        await page.waitForSelector("#followTrade", { timeout: 300000 })
+        await page.click("#followTrade")
+        await page.waitForFunction(() => /≈|Could not|trade it on four.meme|short selling/i.test(document.getElementById("modalBody").innerText), { timeout: 60000 })
+        await page.screenshot({ path: `${OUT}/trade-${id}-${stamp}.png` })
       } else if (mode === "reveal") {
         const [id] = rest
         await page.evaluate(() => document.querySelector('[data-status="all"]').click())

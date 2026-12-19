@@ -1,0 +1,52 @@
+{
+  "_format": "hh3-sol-build-info-1",
+  "id": "solc-0_8_27-8b2f956a9149f93fe7583adb02ba91cf952bd4ca",
+  "solcVersion": "0.8.27",
+  "solcLongVersion": "0.8.27+commit.40a35a09",
+  "compilerType": "solc",
+  "toolVersions": {
+    "hardhat": "3.25.0"
+  },
+  "userSourceNameMap": {
+    "contracts/feeds/FeedRegistry.sol": "project/contracts/feeds/FeedRegistry.sol"
+  },
+  "input": {
+    "language": "Solidity",
+    "settings": {
+      "evmVersion": "cancun",
+      "optimizer": {
+        "enabled": true,
+        "runs": 200
+      },
+      "outputSelection": {
+        "*": {
+          "": [
+            "ast"
+          ],
+          "*": [
+            "abi",
+            "evm.bytecode.linkReferences",
+            "evm.bytecode.object",
+            "evm.bytecode.opcodes",
+            "evm.bytecode.sourceMap",
+            "evm.deployedBytecode.immutableReferences",
+            "evm.deployedBytecode.linkReferences",
+            "evm.deployedBytecode.object",
+            "evm.deployedBytecode.opcodes",
+            "evm.deployedBytecode.sourceMap",
+            "evm.methodIdentifiers"
+          ]
+        }
+      },
+      "remappings": []
+    },
+    "sources": {
+      "project/contracts/feeds/FeedRegistry.sol": {
+        "content": "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.27;\n\nimport {RelayFeed} from \"./RelayFeed.sol\";\n\n/// @title Which Four.meme tokens have a relayed price feed\n/// @notice Anyone can ask for a token (requestFeed); the relayer checks on mainnet that it is a Four.meme token and\n///         creates its feed. Sealed Calls only accepts calls on feeds created here.\ncontract FeedRegistry {\n    address public immutable relayer;\n    mapping(address feed => bool) public isFeed;\n    mapping(address token => address) public feedOf;\n    address[] public feeds;\n\n    event FeedRequested(address indexed token, address indexed by);\n    event FeedCreated(address indexed token, address feed, string symbol);\n\n    error NotRelayer();\n    error FeedExists(address feed);\n\n    constructor(address relayer_) {\n        relayer = relayer_;\n    }\n\n    function requestFeed(address token) external {\n        address existing = feedOf[token];\n        if (existing != address(0)) revert FeedExists(existing);\n        emit FeedRequested(token, msg.sender);\n    }\n\n    function createFeed(address token, string calldata symbol) external returns (address feed) {\n        if (msg.sender != relayer) revert NotRelayer();\n        address existing = feedOf[token];\n        if (existing != address(0)) revert FeedExists(existing);\n        feed = address(new RelayFeed(relayer, token, symbol));\n        feedOf[token] = feed;\n        isFeed[feed] = true;\n        feeds.push(feed);\n        emit FeedCreated(token, feed, symbol);\n    }\n\n    function feedCount() external view returns (uint256) {\n        return feeds.length;\n    }\n}\n"
+      },
+      "project/contracts/feeds/RelayFeed.sol": {
+        "content": "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.27;\n\n/// @title Relayed price of one Four.meme token, for BNB Chain testnet\n/// @notice Four.meme runs on BNB Chain mainnet; the Zama protocol on BNB Chain is testnet only. The relayer copies the\n///         token's mainnet price (bonding curve, or the deepest PancakeSwap pool once the token has graduated) into\n///         rounds here. Each round records the mainnet block it was read at, so anyone can check it against mainnet.\n///         Read like a Chainlink AggregatorV3: price in BNB per whole token, 18 decimals.\n/// @dev Trusted component: only the relayer can push. It cannot change or delete a pushed round.\ncontract RelayFeed {\n    struct Round {\n        int256 answer;\n        uint64 updatedAt;\n        uint64 sourceBlock;\n    }\n\n    uint8 public constant decimals = 18;\n    address public immutable relayer;\n    address public immutable token;\n    string public symbol;\n    Round[] private _rounds;\n\n    event Pushed(uint80 indexed roundId, int256 answer, uint64 sourceBlock);\n\n    error NotRelayer();\n    error BadAnswer();\n    error NoData();\n\n    constructor(address relayer_, address token_, string memory symbol_) {\n        relayer = relayer_;\n        token = token_;\n        symbol = symbol_;\n    }\n\n    function push(int256 answer, uint64 sourceBlock) external returns (uint80 roundId) {\n        if (msg.sender != relayer) revert NotRelayer();\n        if (answer <= 0) revert BadAnswer();\n        _rounds.push(Round(answer, uint64(block.timestamp), sourceBlock));\n        roundId = uint80(_rounds.length);\n        emit Pushed(roundId, answer, sourceBlock);\n    }\n\n    function description() external view returns (string memory) {\n        return string.concat(symbol, \" / BNB (relayed from BNB Chain mainnet)\");\n    }\n\n    function latestRound() external view returns (uint80) {\n        return uint80(_rounds.length);\n    }\n\n    function latestRoundData() external view returns (uint80, int256, uint256, uint256, uint80) {\n        return getRoundData(uint80(_rounds.length));\n    }\n\n    /// @dev Round ids start at 1. Reverts for a round that does not exist, like Chainlink.\n    function getRoundData(uint80 roundId) public view returns (uint80, int256, uint256, uint256, uint80) {\n        if (roundId == 0 || roundId > _rounds.length) revert NoData();\n        Round memory r = _rounds[roundId - 1];\n        return (roundId, r.answer, r.updatedAt, r.updatedAt, roundId);\n    }\n\n    function sourceBlockOf(uint80 roundId) external view returns (uint64) {\n        if (roundId == 0 || roundId > _rounds.length) revert NoData();\n        return _rounds[roundId - 1].sourceBlock;\n    }\n}\n"
+      }
+    }
+  }
+}

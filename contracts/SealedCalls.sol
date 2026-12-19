@@ -10,12 +10,17 @@ interface IAggregatorV3 {
     function getRoundData(uint80 roundId) external view returns (uint80, int256, uint256, uint256, uint80);
 }
 
-/// @title Sealed Calls: paid trading calls that are encrypted, settled under FHE, and free when wrong
-/// @notice A caller posts an encrypted call (direction and minimum move) on a Chainlink price feed and locks a bond in
-///         BNB. Buyers pay BNB to decrypt it. At expiry the contract compares the call with the Chainlink price under
-///         FHE and reveals only whether it was right. Right: the caller is paid. Wrong: every buyer is refunded and the
-///         bond is burned. The call itself is never made public.
-/// @dev No owner, no upgrade, no admin withdrawal. Parameters are constants or set once in the constructor.
+interface IFeedRegistry {
+    function isFeed(address feed) external view returns (bool);
+}
+
+/// @title Sealed Calls: paid memecoin calls that stay encrypted while they are for sale, and are free when wrong
+/// @notice A caller posts an encrypted call (direction and minimum move) on a Four.meme token and locks a bond in BNB.
+///         Buyers pay BNB to decrypt it. At the end the contract compares the call with the token's price under FHE,
+///         then decrypts the result together with the call itself, so everyone can check the verdict. Right: the caller
+///         is paid. Wrong: every buyer is refunded and the bond is burned.
+/// @dev No owner, no upgrade, no admin withdrawal. Prices come from feeds in the registry (relayed from mainnet, see
+///      RelayFeed): the relayer is the one trusted party, and every round it pushes names the mainnet block it read.
 contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
     /// @notice Targets below this move are raised to it under encryption, so trivial calls cannot pad a record.
     uint16 public constant MIN_MOVE_BPS = 100;
@@ -23,8 +28,6 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
     uint64 public constant MAX_DURATION = 30 days;
     /// @notice A price round later than this after the moment it should describe is too stale: the call is voided.
     uint64 public constant MAX_ROUND_DELAY = 2 hours;
-    /// @notice After expiry, price rounds from the call's window can still be submitted for this long; settlement waits.
-    uint64 public constant TOUCH_GRACE = 1 hours;
     uint256 public constant PLATFORM_FEE_BPS = 1000;
     address public constant BURN_ADDRESS = 0x000000000000000000000000000000000000dEaD;
     uint256 public constant MIN_NAME_BYTES = 3;
@@ -53,12 +56,6 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
         ebool up;
         euint16 moveBps;
         ebool right;
-        // Touch tracking: entry is fixed by the first touch or by settlement.
-        uint64 entryAt;
-        uint32 touches;
-        int256 high;
-        int256 low;
-        ebool touched;
         // After the call is over, its content becomes public (set by finalize, or by reveal for a void call).
         bool revealed;
         bool revealedUp;
@@ -74,7 +71,7 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
 
     address public immutable treasury;
     uint128 public immutable minBond;
-    mapping(address feed => bool) public isFeed;
+    IFeedRegistry public immutable registry;
 
     Call[] private _calls;
     mapping(uint256 id => mapping(address buyer => bool)) public hasBought;
@@ -90,7 +87,6 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
     event Posted(uint256 indexed id, address indexed caller, address indexed feed, uint64 expiry, uint128 price, uint128 bond);
     event Bought(uint256 indexed id, address indexed buyer);
     event Settling(uint256 indexed id, int256 entryPrice, int256 exitPrice, ebool right);
-    event Touched(uint256 indexed id, uint80 roundId, int256 price);
     event Revealed(uint256 indexed id, bool up, uint16 moveBps);
     event Resolved(uint256 indexed id, Status status);
     event Refunded(uint256 indexed id, address indexed buyer, uint256 amount);
@@ -111,10 +107,6 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
     error NotSettling();
     error NotVoid();
     error AlreadyRevealed();
-    error TooEarly();
-    error TouchClosed();
-    error StaleEntry();
-    error NotNewExtreme();
     error PriceAvailable();
     error NothingToRefund();
     error NothingOwed();
@@ -122,12 +114,10 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
     error BadName();
     error NameTaken();
 
-    constructor(address treasury_, uint128 minBond_, address[] memory feeds) {
+    constructor(address treasury_, uint128 minBond_, IFeedRegistry registry_) {
         treasury = treasury_;
         minBond = minBond_;
-        for (uint256 i = 0; i < feeds.length; i++) {
-            isFeed[feeds[i]] = true;
-        }
+        registry = registry_;
     }
 
     // ------------------------------------------------------------------ profile
@@ -157,7 +147,7 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
         externalEuint16 moveBps,
         bytes calldata inputProof
     ) external payable returns (uint256 id) {
-        if (!isFeed[feed]) revert UnknownFeed();
+        if (!registry.isFeed(feed)) revert UnknownFeed();
         if (expiry < block.timestamp + MIN_DURATION || expiry > block.timestamp + MAX_DURATION) revert BadExpiry();
         if (price == 0) revert ZeroPrice();
         uint128 bond = price > minBond ? price : minBond;
@@ -226,61 +216,40 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
 
     // ------------------------------------------------------------------ settlement (anyone)
 
-    /// @notice Touch counts: submit a Chainlink round from the call's window (after the entry round, up to expiry) that
-    ///         is a new high or a new low since entry. The contract checks under encryption whether that price reached
-    ///         the target and remembers it; nobody learns the answer until settlement. Open to anyone until
-    ///         TOUCH_GRACE after expiry. The keeper submits every new high and every new low, so a submission says
-    ///         nothing about the call's direction.
-    function touch(uint256 id, uint80 entryRound, uint80 roundId) external {
-        Call storage c = _calls[id];
-        if (c.status != Status.Open) revert NotOpen();
-        if (block.timestamp > uint256(c.expiry) + TOUCH_GRACE) revert TouchClosed();
-        if (!_fixEntry(c, entryRound)) revert StaleEntry();
-
-        (, int256 price, , uint256 at, ) = IAggregatorV3(c.feed).getRoundData(roundId);
-        if (at <= c.entryAt || at > c.expiry || price <= 0) revert BadRound();
-        if (price > c.high) c.high = price;
-        else if (price < c.low) c.low = price;
-        else revert NotNewExtreme();
-
-        ebool hit = _reached(c, price);
-        c.touched = c.touches == 0 ? hit : FHE.or(c.touched, hit);
-        FHE.allowThis(c.touched);
-        c.touches += 1;
-        emit Touched(id, roundId, price);
-    }
-
-    /// @notice Step 1 after expiry. Pass the first Chainlink round after posting (entry) and the first round after
-    ///         expiry (exit); both are checked to be exactly those rounds. The comparison runs on the encrypted call and
-    ///         only its result is made publicly decryptable.
+    /// @notice Step 1 after expiry. Pass the first price round after posting (start) and the first round after expiry
+    ///         (end); both are checked to be exactly those rounds. The comparison runs on the encrypted call; its result
+    ///         and the call itself are then made publicly decryptable.
     function settle(uint256 id, uint80 entryRound, uint80 exitRound) external nonReentrant {
         Call storage c = _calls[id];
         if (c.status != Status.Open) revert NotOpen();
-        if (block.timestamp <= uint256(c.expiry) + TOUCH_GRACE) revert TooEarly();
+        if (block.timestamp <= c.expiry) revert NotExpired();
 
-        if (!_fixEntry(c, entryRound)) {
-            _void(id, c);
-            return;
-        }
+        (int256 entry, uint256 entryAt) = _firstRoundAfter(c.feed, entryRound, c.postedAt);
         (int256 exit, uint256 exitAt) = _firstRoundAfter(c.feed, exitRound, c.expiry);
-        if (exitAt > c.expiry + MAX_ROUND_DELAY || exit <= 0) {
+        bool stale = entryAt > c.postedAt + MAX_ROUND_DELAY ||
+            entryAt >= c.expiry ||
+            exitAt > c.expiry + MAX_ROUND_DELAY ||
+            entry <= 0 ||
+            exit <= 0;
+        if (stale) {
             _void(id, c);
             return;
         }
 
-        // Right if the target was reached at any submitted round in the window or at the first round after expiry.
-        ebool atExit = _reached(c, exit);
-        ebool right = c.touches == 0 ? atExit : FHE.or(c.touched, atExit);
+        uint16 upMove = exit > entry ? _bps(exit - entry, entry) : 0;
+        uint16 downMove = entry > exit ? _bps(entry - exit, entry) : 0;
+        ebool right = FHE.select(c.up, FHE.le(c.moveBps, upMove), FHE.le(c.moveBps, downMove));
         FHE.allowThis(right);
         FHE.makePubliclyDecryptable(right);
         // The call is over: its content stops being worth paying for, so it is opened up for everyone to check.
         FHE.makePubliclyDecryptable(c.up);
         FHE.makePubliclyDecryptable(c.moveBps);
 
+        c.entryPrice = entry;
         c.exitPrice = exit;
         c.right = right;
         c.status = Status.Settling;
-        emit Settling(id, c.entryPrice, exit, right);
+        emit Settling(id, entry, exit, right);
     }
 
     /// @notice Step 2: submit the decrypted result and the decrypted call (right, up, moveBps, in that order) with the
@@ -353,27 +322,6 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
 
     // ------------------------------------------------------------------ internal
 
-    /// @dev Fixes the entry price once: the first round strictly after posting, within MAX_ROUND_DELAY and before
-    ///      expiry. Returns false (and stores nothing) if that round is stale, so settlement can void the call.
-    function _fixEntry(Call storage c, uint80 entryRound) private returns (bool) {
-        if (c.entryAt != 0) return true;
-        (int256 entry, uint256 entryAt) = _firstRoundAfter(c.feed, entryRound, c.postedAt);
-        if (entryAt > c.postedAt + MAX_ROUND_DELAY || entryAt >= c.expiry || entry <= 0) return false;
-        c.entryPrice = entry;
-        c.entryAt = uint64(entryAt);
-        c.high = entry;
-        c.low = entry;
-        return true;
-    }
-
-    /// @dev Encrypted "did this price reach the call's target from the entry price".
-    function _reached(Call storage c, int256 price) private returns (ebool) {
-        int256 entry = c.entryPrice;
-        uint16 upMove = price > entry ? _bps(price - entry, entry) : 0;
-        uint16 downMove = entry > price ? _bps(entry - price, entry) : 0;
-        return FHE.select(c.up, FHE.le(c.moveBps, upMove), FHE.le(c.moveBps, downMove));
-    }
-
     function _storeReveal(uint256 id, Call storage c, bool up, uint16 moveBps) private {
         c.revealed = true;
         c.revealedUp = up;
@@ -423,7 +371,8 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
     function _firstRoundAfter(address feed, uint80 roundId, uint256 t) private view returns (int256, uint256) {
         (, int256 answer, , uint256 updatedAt, ) = IAggregatorV3(feed).getRoundData(roundId);
         if (updatedAt <= t) revert BadRound();
-        // The first round of a phase has no predecessor in that phase; any other round's predecessor must be at or before t.
+        // The first round has no predecessor (on a Chainlink proxy: the first round of a phase); any other round's
+        // predecessor must be at or before t.
         if (uint64(roundId) > 1) {
             (, , , uint256 prevAt, ) = IAggregatorV3(feed).getRoundData(roundId - 1);
             if (prevAt > t) revert BadRound();

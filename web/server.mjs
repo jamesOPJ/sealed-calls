@@ -1,58 +1,110 @@
-// Sealed Calls demo site: serves the built front-end and a paged, indexed read-only view of the contract.
-// The index lives in memory and is refreshed every 15 s: calls (only unfinished ones are re-read), buyers, refunds
-// and names from events, caller records computed from the calls, and a per-feed cache of Chainlink rounds.
-// MARKET_ADDRESS picks the contract; START_BLOCK is its deployment block (where event scanning starts).
+// Sealed Calls demo site: serves the built front-end and a paged, indexed read-only view of the contracts.
+// The index lives in memory and is refreshed every 15 s: tokens (feeds in the registry, with mainnet metadata), calls
+// (only unfinished ones are re-read), buyers, refunds and names from events, caller records computed from the calls,
+// and a per-feed cache of relayed price rounds.
+// MARKET_ADDRESS and REGISTRY_ADDRESS pick the contracts; START_BLOCK is their deployment block.
 import { createServer } from "node:http"
 import { readFileSync, existsSync, statSync } from "node:fs"
 import { extname, join, normalize } from "node:path"
 import { gzipSync } from "node:zlib"
-import { createPublicClient, http, parseAbiItem, isAddress } from "viem"
-import { bscTestnet } from "viem/chains"
-import { RPC, FEEDS, STATUS } from "./src/config.js"
+import { createPublicClient, http, parseAbi, parseAbiItem, isAddress } from "viem"
+import { bsc, bscTestnet } from "viem/chains"
+import { RPC, MAINNET_RPC, STATUS } from "./src/config.js"
 
 const PORT = Number(process.env.PORT || 5058)
 const MARKET = process.env.MARKET_ADDRESS
+const REGISTRY = process.env.REGISTRY_ADDRESS
 const START_BLOCK = BigInt(process.env.START_BLOCK || 0)
-if (!MARKET) throw new Error("Set MARKET_ADDRESS")
+if (!process.env.DEMO_FAKE && (!MARKET || !REGISTRY)) throw new Error("Set MARKET_ADDRESS and REGISTRY_ADDRESS")
 const DIST = new URL(`./${process.env.DIST_DIR || "dist"}/`, import.meta.url).pathname // DIST_DIR lets a test build run beside the live one
-const abi = JSON.parse(readFileSync(new URL("../artifacts/contracts/SealedCalls.sol/SealedCalls.json", import.meta.url))).abi
-const feedAbi = [
-  parseAbiItem("function latestRoundData() view returns (uint80,int256,uint256,uint256,uint80)"),
-  parseAbiItem("function getRoundData(uint80) view returns (uint80,int256,uint256,uint256,uint80)")
-]
+const artifact = (p) => JSON.parse(readFileSync(new URL(`../artifacts/contracts/${p}`, import.meta.url))).abi
+const abi = artifact("SealedCalls.sol/SealedCalls.json")
+const registryAbi = artifact("feeds/FeedRegistry.sol/FeedRegistry.json")
+const feedAbi = artifact("feeds/RelayFeed.sol/RelayFeed.json")
 const EVENTS = {
   bought: parseAbiItem("event Bought(uint256 indexed id, address indexed buyer)"),
   refunded: parseAbiItem("event Refunded(uint256 indexed id, address indexed buyer, uint256 amount)"),
   name: parseAbiItem("event NameSet(address indexed account, string name)")
 }
-const client = createPublicClient({ chain: bscTestnet, transport: http(RPC, { timeout: 20_000 }), batch: { multicall: true } })
+const HELPER3 = "0xF251F83e40a78868FcfA3FA4599Dad6494E46034"
+const helperAbi = parseAbi([
+  "function getTokenInfo(address token) view returns (uint256 version, address tokenManager, address quote, uint256 lastPrice, uint256 tradingFeeRate, uint256 minTradingFee, uint256 launchTime, uint256 offers, uint256 maxOffers, uint256 funds, uint256 maxFunds, bool liquidityAdded)"
+])
+const erc20 = parseAbi(["function symbol() view returns (string)", "function name() view returns (string)", "function decimals() view returns (uint8)"])
+const client = createPublicClient({ chain: bscTestnet, transport: http(RPC, { timeout: 20_000 }) })
+const mainnet = createPublicClient({ chain: bsc, transport: http(MAINNET_RPC, { timeout: 20_000 }) })
 const FINAL = new Set(["Right", "Wrong"])
-const MASK = (1n << 64n) - 1n
+const ZERO = "0x0000000000000000000000000000000000000000"
 const wei = (v) => Number(v) / 1e18
 const lc = (a) => a.toLowerCase()
 
 // ---------------------------------------------------------------- index
 
 const idx = {
+  tokens: new Map(), // lowercase feed -> token info
   calls: new Map(), // id -> call
   buyers: new Map(), // id -> Set(lowercase buyer)
-  boughtBy: new Map(), // lowercase buyer -> Set(id)
   refunded: new Set(), // `${id}:${buyer}`
   names: new Map(), // lowercase address -> name
   cursor: START_BLOCK,
-  prices: {},
-  callers: [], // derived
+  callers: [],
   totals: {},
   updatedAt: 0
 }
-const rounds = new Map() // feed -> sorted array of { id, at, price } (current phase only)
+const rounds = new Map() // lowercase feed -> [{ id, at, price }] sorted by id
+
+// Mainnet facts about a Four.meme token: quote currency, graduated or not, name. Cached for 5 minutes.
+const mainnetCache = new Map()
+async function mainnetToken(token) {
+  const hit = mainnetCache.get(lc(token))
+  if (hit && Date.now() - hit.at < 300_000) return hit.value
+  let value = null
+  try {
+    const info = await mainnet.readContract({ address: HELPER3, abi: helperAbi, functionName: "getTokenInfo", args: [token] })
+    if (info[0] > 0n && info[3] > 0n) {
+      const [name, symbol] = await Promise.all([
+        mainnet.readContract({ address: token, abi: erc20, functionName: "name" }).catch(() => ""),
+        mainnet.readContract({ address: token, abi: erc20, functionName: "symbol" }).catch(() => "")
+      ])
+      const quoteSymbol = info[2] === ZERO ? "BNB" : await mainnet.readContract({ address: info[2], abi: erc20, functionName: "symbol" }).catch(() => "?")
+      value = { name, symbol, quote: info[2], quoteSymbol, graduated: info[11], manager: info[1], launchTime: Number(info[6]), funds: wei(info[9]), maxFunds: wei(info[10]) }
+    }
+  } catch {
+    value = null
+  }
+  mainnetCache.set(lc(token), { at: Date.now(), value })
+  return value
+}
+
+async function refreshTokens() {
+  const count = Number(await client.readContract({ address: REGISTRY, abi: registryAbi, functionName: "feedCount" }))
+  const known = idx.tokens.size
+  if (count > known) {
+    const feeds = await client.multicall({ contracts: [...Array(count - known).keys()].map((i) => ({ address: REGISTRY, abi: registryAbi, functionName: "feeds", args: [BigInt(known + i)] })), allowFailure: false })
+    const meta = await client.multicall({ contracts: feeds.flatMap((f) => [{ address: f, abi: feedAbi, functionName: "token" }, { address: f, abi: feedAbi, functionName: "symbol" }]), allowFailure: false })
+    feeds.forEach((f, k) => idx.tokens.set(lc(f), { feed: f, token: meta[2 * k], symbol: meta[2 * k + 1], name: "", quoteSymbol: "BNB", graduated: false, price: null, updatedAt: 0 }))
+  }
+  const list = [...idx.tokens.values()]
+  if (!list.length) return
+  const latest = await client.multicall({ contracts: list.map((t) => ({ address: t.feed, abi: feedAbi, functionName: "latestRoundData" })), allowFailure: true })
+  list.forEach((t, k) => {
+    if (latest[k].status === "success") Object.assign(t, { price: wei(latest[k].result[1]), updatedAt: Number(latest[k].result[3]), roundId: Number(latest[k].result[0]) })
+  })
+  for (const t of list) {
+    const m = await mainnetToken(t.token)
+    if (m) Object.assign(t, { name: m.name, quoteSymbol: m.quoteSymbol, graduated: m.graduated, quote: m.quote })
+  }
+}
 
 function toCall(i, c) {
+  const t = idx.tokens.get(lc(c.feed)) || {}
   return {
     id: i,
     caller: c.caller,
     feed: c.feed,
-    asset: FEEDS[c.feed] || c.feed,
+    token: t.token || null,
+    asset: t.symbol || c.feed.slice(0, 8),
+    quoteSymbol: t.quoteSymbol || "BNB",
     postedAt: Number(c.postedAt),
     expiry: Number(c.expiry),
     price: wei(c.price),
@@ -60,11 +112,8 @@ function toCall(i, c) {
     bond: wei(c.bond),
     buyers: Number(c.buyers),
     status: STATUS[c.status],
-    entryPrice: c.entryAt ? Number(c.entryPrice) / 1e8 : null,
-    exitPrice: c.exitPrice ? Number(c.exitPrice) / 1e8 : null,
-    touches: Number(c.touches),
-    high: c.touches ? Number(c.high) / 1e8 : null,
-    low: c.touches ? Number(c.low) / 1e8 : null,
+    entryPrice: c.entryPrice ? wei(c.entryPrice) : null,
+    exitPrice: c.exitPrice ? wei(c.exitPrice) : null,
     revealed: c.revealed ? { up: c.revealedUp, moveBps: Number(c.revealedMoveBps) } : null,
     handles: { up: c.up, moveBps: c.moveBps, right: c.right }
   }
@@ -91,83 +140,45 @@ async function refreshEvents() {
     const [b, r, n] = await Promise.all(Object.values(EVENTS).map((event) => client.getLogs({ address: MARKET, event, fromBlock: idx.cursor, toBlock: to })))
     for (const l of b) {
       const id = Number(l.args.id)
-      const who = lc(l.args.buyer)
       if (!idx.buyers.has(id)) idx.buyers.set(id, new Set())
-      idx.buyers.get(id).add(who)
-      if (!idx.boughtBy.has(who)) idx.boughtBy.set(who, new Set())
-      idx.boughtBy.get(who).add(id)
+      idx.buyers.get(id).add(lc(l.args.buyer))
     }
     for (const l of r) idx.refunded.add(`${Number(l.args.id)}:${lc(l.args.buyer)}`)
-    for (const l of n.sort((x, y) => Number(x.blockNumber - y.blockNumber) || x.logIndex - y.logIndex)) idx.names.set(lc(l.args.account), l.args.name)
+    for (const l of n) idx.names.set(lc(l.args.account), l.args.name)
     idx.cursor = to + 1n
   }
 }
 
-// Chainlink rounds per feed, from the earliest time any unsettled call needs up to the latest round.
+// Relayed rounds of each feed that has a running call, for the start price and the observed high and low.
 async function refreshRounds() {
   const open = [...idx.calls.values()].filter((c) => c.status === "Open")
-  const latestRes = await client.multicall({ contracts: Object.keys(FEEDS).map((a) => ({ address: a, abi: feedAbi, functionName: "latestRoundData" })), allowFailure: true })
-  Object.keys(FEEDS).forEach((feed, k) => {
-    const r = latestRes[k]
-    if (r.status === "success") idx.prices[FEEDS[feed]] = { price: Number(r.result[1]) / 1e8, updatedAt: Number(r.result[3]), roundId: r.result[0] }
-  })
-  for (const feed of Object.keys(FEEDS)) {
-    const latest = idx.prices[FEEDS[feed]]
-    if (!latest) continue
-    const need = open.filter((c) => c.feed === feed)
-    if (!need.length) continue
-    const since = Math.min(...need.map((c) => c.postedAt))
-    const phase = latest.roundId >> 64n
-    let list = rounds.get(feed) ?? []
-    if (list.length && list[0].id >> 64n !== phase) list = []
-    let from
-    if (!list.length || list[0].at > since) {
-      // Binary search the last round at or before `since`, then fill forward.
-      let lo = 1n
-      let hi = latest.roundId & MASK
-      while (lo < hi) {
-        const mid = (lo + hi + 1n) / 2n
-        const r = await client.readContract({ address: feed, abi: feedAbi, functionName: "getRoundData", args: [(phase << 64n) | mid] }).catch(() => null)
-        if (r && Number(r[3]) <= since) lo = mid
-        else hi = mid - 1n
-      }
-      list = []
-      from = lo
-    } else {
-      from = (list[list.length - 1].id & MASK) + 1n
-    }
+  for (const t of idx.tokens.values()) {
+    if (!open.some((c) => lc(c.feed) === lc(t.feed)) || !t.roundId) continue
+    const list = rounds.get(lc(t.feed)) ?? []
+    const from = list.length ? list[list.length - 1].id + 1 : Math.max(1, t.roundId - 600)
     const ids = []
-    for (let r = from; r <= (latest.roundId & MASK); r++) ids.push((phase << 64n) | r)
+    for (let r = from; r <= t.roundId; r++) ids.push(r)
     for (let k = 0; k < ids.length; k += 200) {
       const batch = ids.slice(k, k + 200)
-      const res = await client.multicall({ contracts: batch.map((id) => ({ address: feed, abi: feedAbi, functionName: "getRoundData", args: [id] })), allowFailure: true })
-      batch.forEach((id, j) => res[j].status === "success" && list.push({ id, at: Number(res[j].result[3]), price: Number(res[j].result[1]) / 1e8 }))
+      const res = await client.multicall({ contracts: batch.map((id) => ({ address: t.feed, abi: feedAbi, functionName: "getRoundData", args: [BigInt(id)] })), allowFailure: true })
+      batch.forEach((id, j) => res[j].status === "success" && list.push({ id, at: Number(res[j].result[3]), price: wei(res[j].result[1]) }))
     }
-    rounds.set(feed, list)
+    rounds.set(lc(t.feed), list)
   }
 }
 
-// What the page shows for a running call: the start price (from the contract once fixed, else the first round after
-// posting) and the observed high and low of Chainlink rounds since then.
 function livePath(c) {
-  const list = rounds.get(c.feed)
+  const list = rounds.get(lc(c.feed))
   if (!list || !list.length) return {}
-  let lo = 0
-  let hi = list.length
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1
-    if (list[mid].at > c.postedAt) hi = mid
-    else lo = mid + 1
-  }
-  const start = list[lo]
-  if (!start) return {}
-  let high = start.price
-  let low = start.price
-  for (let k = lo + 1; k < list.length && list[k].at <= c.expiry; k++) {
+  const k0 = list.findIndex((r) => r.at > c.postedAt)
+  if (k0 < 0) return {}
+  let high = list[k0].price
+  let low = list[k0].price
+  for (let k = k0 + 1; k < list.length && list[k].at <= c.expiry; k++) {
     high = Math.max(high, list[k].price)
     low = Math.min(low, list[k].price)
   }
-  return { startPreview: start.price, observedHigh: high, observedLow: low }
+  return { startPreview: list[k0].price, observedHigh: high, observedLow: low }
 }
 
 function wilsonLower(right, n) {
@@ -177,12 +188,22 @@ function wilsonLower(right, n) {
   return (p + (z * z) / (2 * n) - z * Math.sqrt((p * (1 - p)) / n + (z * z) / (4 * n * n))) / (1 + (z * z) / n)
 }
 
+// How often a coin flip would have been right with the same target: both directions are checked against the actual
+// start and end prices. 1 = either direction won, 0.5 = one did, 0 = neither moved far enough.
+function coinFlip(c) {
+  if (!c.revealed || !c.entryPrice || !c.exitPrice) return null
+  const m = c.revealed.moveBps / 10000
+  const up = c.exitPrice >= c.entryPrice * (1 + m) ? 1 : 0
+  const down = c.exitPrice <= c.entryPrice * (1 - m) ? 1 : 0
+  return (up + down) / 2
+}
+
 function derive() {
   const now = Date.now() / 1000
   const by = new Map()
   for (const c of idx.calls.values()) {
     const key = lc(c.caller)
-    if (!by.has(key)) by.set(key, { address: c.caller, name: "", posted: 0, right: 0, wrong: 0, voided: 0, open: 0, earned: 0, moveSum: 0, moveN: 0, firstAt: c.postedAt, lastAt: c.postedAt })
+    if (!by.has(key)) by.set(key, { address: c.caller, name: "", posted: 0, right: 0, wrong: 0, voided: 0, open: 0, earned: 0, moveSum: 0, moveN: 0, skill: 0, chance: 0, firstAt: c.postedAt, lastAt: c.postedAt })
     const s = by.get(key)
     s.posted++
     s.firstAt = Math.min(s.firstAt, c.postedAt)
@@ -192,21 +213,25 @@ function derive() {
     if (c.status === "Void") s.voided++
     if (c.status === "Open" && c.expiry > now) s.open++
     if (c.revealed) (s.moveSum += c.revealed.moveBps), s.moveN++
+    const flip = FINAL.has(c.status) ? coinFlip(c) : null
+    if (flip != null) (s.chance += flip), (s.skill += (c.status === "Right" ? 1 : 0) - flip)
   }
   idx.callers = [...by.values()].map((s) => {
     const n = s.right + s.wrong
-    return { ...s, name: idx.names.get(lc(s.address)) || "", settled: n, hitRate: n ? s.right / n : null, lb: wilsonLower(s.right, n), avgMoveBps: s.moveN ? Math.round(s.moveSum / s.moveN) : null }
+    return { ...s, name: idx.names.get(lc(s.address)) || "", settled: n, hitRate: n ? s.right / n : null, lb: wilsonLower(s.right, n), avgMoveBps: s.moveN ? Math.round(s.moveSum / s.moveN) : null, skill: Math.round(s.skill * 10) / 10, chance: Math.round(s.chance * 10) / 10 }
   })
   const ranked = [...idx.callers].sort(byRank)
   ranked.forEach((c, i) => (c.rank = c.settled ? i + 1 : null))
   const calls = [...idx.calls.values()]
   const sum = (f) => calls.reduce((a, c) => a + f(c), 0)
+  for (const t of idx.tokens.values()) t.openCalls = calls.filter((c) => lc(c.feed) === lc(t.feed) && c.status === "Open" && c.expiry > now).length
   idx.totals = {
     calls: calls.length,
     open: sum((c) => (c.status === "Open" && c.expiry > now ? 1 : 0)),
     right: sum((c) => (c.status === "Right" ? 1 : 0)),
     wrong: sum((c) => (c.status === "Wrong" ? 1 : 0)),
     callers: idx.callers.length,
+    tokens: idx.tokens.size,
     refunded: sum((c) => (c.status === "Wrong" || c.status === "Void" ? c.price * c.buyers : 0)),
     burned: sum((c) => (c.status === "Wrong" ? c.bond : 0)),
     paidToCallers: sum((c) => (c.status === "Right" ? c.price * c.buyers * 0.9 : 0))
@@ -214,12 +239,14 @@ function derive() {
   idx.updatedAt = Date.now()
 }
 
-const byRank = (a, b) => (b.lb ?? -1) - (a.lb ?? -1) || b.settled - a.settled || a.firstAt - b.firstAt
+// Callers rank by how many more calls they got right than a coin flip would have, then by a cautious hit rate.
+const byRank = (a, b) => (b.settled ? b.skill : -1e9) - (a.settled ? a.skill : -1e9) || (b.lb ?? -1) - (a.lb ?? -1) || b.settled - a.settled || a.firstAt - b.firstAt
 
 let refreshing = null
 async function refresh() {
   refreshing ??= (async () => {
     try {
+      await refreshTokens()
       await refreshEvents()
       await refreshCalls()
       await refreshRounds()
@@ -235,11 +262,21 @@ async function refresh() {
 
 // ---------------------------------------------------------------- queries
 
-const callerSummary = (addr) => idx.callers.find((c) => lc(c.address) === lc(addr)) || { address: addr, name: idx.names.get(lc(addr)) || "", posted: 0, right: 0, wrong: 0, settled: 0, lb: null, hitRate: null, rank: null }
+const callerSummary = (addr) => idx.callers.find((c) => lc(c.address) === lc(addr)) || { address: addr, name: idx.names.get(lc(addr)) || "", posted: 0, right: 0, wrong: 0, settled: 0, lb: null, hitRate: null, rank: null, skill: 0, chance: 0 }
 
 function present(c, viewer) {
   const s = callerSummary(c.caller)
-  const out = { ...c, callerName: s.name, callerRecord: { right: s.right, wrong: s.wrong, settled: s.settled, lb: s.lb, rank: s.rank, avgMoveBps: s.avgMoveBps } }
+  const t = idx.tokens.get(lc(c.feed)) || {}
+  const out = {
+    ...c,
+    tokenName: t.name || "",
+    graduated: !!t.graduated,
+    priceNow: t.price ?? null,
+    priceAt: t.updatedAt || null,
+    coinFlip: FINAL.has(c.status) ? coinFlip(c) : null,
+    callerName: s.name,
+    callerRecord: { right: s.right, wrong: s.wrong, settled: s.settled, lb: s.lb, rank: s.rank, skill: s.skill, chance: s.chance, avgMoveBps: s.avgMoveBps }
+  }
   if (c.status === "Open") Object.assign(out, livePath(c))
   if (viewer) {
     out.paid = idx.buyers.get(c.id)?.has(viewer) || false
@@ -252,7 +289,7 @@ function queryCalls(p) {
   const now = Date.now() / 1000
   const viewer = isAddress(p.get("viewer") || "") ? lc(p.get("viewer")) : null
   const status = p.get("status") || "open"
-  const asset = p.get("asset")
+  const feed = p.get("feed")
   const caller = p.get("caller")
   const mine = isAddress(p.get("mine") || "") ? lc(p.get("mine")) : null
   const q = (p.get("q") || "").trim().toLowerCase()
@@ -260,15 +297,21 @@ function queryCalls(p) {
   const live = (c) => c.status === "Open" && c.expiry > now
   if (status === "open") list = list.filter(live)
   else if (status === "ended") list = list.filter((c) => !live(c))
-  if (asset && asset !== "all") list = list.filter((c) => c.asset === asset)
+  if (feed && isAddress(feed)) list = list.filter((c) => lc(c.feed) === lc(feed))
   if (caller && isAddress(caller)) list = list.filter((c) => lc(c.caller) === lc(caller))
   if (mine) list = list.filter((c) => lc(c.caller) === mine || idx.buyers.get(c.id)?.has(mine))
-  if (q) list = list.filter((c) => lc(c.caller).startsWith(q) || (idx.names.get(lc(c.caller)) || "").toLowerCase().includes(q))
-  const lbOf = (c) => callerSummary(c.caller).lb ?? -1
+  if (q) {
+    list = list.filter((c) => {
+      const t = idx.tokens.get(lc(c.feed)) || {}
+      const name = idx.names.get(lc(c.caller)) || ""
+      return lc(c.caller).startsWith(q) || name.toLowerCase().includes(q) || (t.symbol || "").toLowerCase().includes(q) || (t.name || "").toLowerCase().includes(q) || (t.token && lc(t.token).startsWith(q))
+    })
+  }
+  const rankOf = (c) => callerSummary(c.caller).skill ?? 0
   const sorts = {
     ending: (a, b) => (live(a) === live(b) ? (live(a) ? a.expiry - b.expiry : b.expiry - a.expiry) : live(a) ? -1 : 1),
     newest: (a, b) => b.postedAt - a.postedAt,
-    best: (a, b) => lbOf(b) - lbOf(a) || a.expiry - b.expiry,
+    best: (a, b) => rankOf(b) - rankOf(a) || a.expiry - b.expiry,
     cheapest: (a, b) => a.price - b.price || a.expiry - b.expiry,
     popular: (a, b) => b.buyers - a.buyers || a.expiry - b.expiry,
     recent: (a, b) => b.expiry - a.expiry
@@ -286,9 +329,9 @@ function queryCallers(p) {
   if (q) list = list.filter((c) => lc(c.address).startsWith(q) || c.name.toLowerCase().includes(q))
   const sorts = {
     rank: byRank,
-    calls: (a, b) => b.posted - a.posted || byRank(a, b),
     hit: (a, b) => (b.hitRate ?? -1) - (a.hitRate ?? -1) || b.settled - a.settled,
     bold: (a, b) => (b.avgMoveBps ?? -1) - (a.avgMoveBps ?? -1) || byRank(a, b),
+    calls: (a, b) => b.posted - a.posted || byRank(a, b),
     earned: (a, b) => b.earned - a.earned || byRank(a, b),
     new: (a, b) => b.firstAt - a.firstAt
   }
@@ -296,6 +339,13 @@ function queryCallers(p) {
   const offset = Math.max(0, Number(p.get("offset")) || 0)
   const limit = Math.min(100, Math.max(1, Number(p.get("limit")) || 30))
   return { total: list.length, offset, items: list.slice(offset, offset + limit) }
+}
+
+function tokenList(p) {
+  const q = (p.get("q") || "").trim().toLowerCase()
+  let list = [...idx.tokens.values()]
+  if (q) list = list.filter((t) => t.symbol.toLowerCase().includes(q) || (t.name || "").toLowerCase().includes(q) || lc(t.token).startsWith(q))
+  return list.sort((a, b) => (b.openCalls || 0) - (a.openCalls || 0) || a.symbol.localeCompare(b.symbol)).slice(0, 50)
 }
 
 // ---------------------------------------------------------------- http
@@ -323,14 +373,20 @@ function sendJson(req, res, status, body) {
 createServer(async (req, res) => {
   const url = new URL(req.url, "http://x")
   if (url.pathname.startsWith("/api/")) {
-    if (!idx.updatedAt) await refresh()
-    if (!idx.updatedAt) return sendJson(req, res, 502, { error: "Could not read BSC testnet right now. Try again in a minute." })
-    const base = { market: MARKET, now: Math.floor(Date.now() / 1000), updatedAt: idx.updatedAt }
-    if (url.pathname === "/api/summary") return sendJson(req, res, 200, { ...base, totals: idx.totals, prices: Object.fromEntries(Object.entries(idx.prices).map(([k, v]) => [k, { price: v.price, updatedAt: v.updatedAt }])) })
+    if (!idx.updatedAt && !process.env.DEMO_FAKE) await refresh()
+    if (!idx.updatedAt) return sendJson(req, res, 502, { error: "Could not read BNB Chain testnet right now. Try again in a minute." })
+    const base = { market: MARKET, registry: REGISTRY, now: Math.floor(Date.now() / 1000), updatedAt: idx.updatedAt }
+    if (url.pathname === "/api/summary") return sendJson(req, res, 200, { ...base, totals: idx.totals, tokens: tokenList(new URLSearchParams()) })
     if (url.pathname === "/api/calls") return sendJson(req, res, 200, { ...base, ...queryCalls(url.searchParams) })
     if (url.pathname === "/api/callers") return sendJson(req, res, 200, { ...base, ...queryCallers(url.searchParams) })
-    const m = url.pathname.match(/^\/api\/caller\/(0x[0-9a-fA-F]{40})$/)
+    if (url.pathname === "/api/tokens") return sendJson(req, res, 200, { ...base, items: tokenList(url.searchParams) })
+    let m = url.pathname.match(/^\/api\/caller\/(0x[0-9a-fA-F]{40})$/)
     if (m) return sendJson(req, res, 200, { ...base, caller: callerSummary(m[1]) })
+    m = url.pathname.match(/^\/api\/token\/(0x[0-9a-fA-F]{40})$/)
+    if (m) {
+      const known = [...idx.tokens.values()].find((t) => lc(t.token) === lc(m[1]))
+      return sendJson(req, res, 200, { ...base, token: m[1], feed: known?.feed || null, fourMeme: process.env.DEMO_FAKE ? null : await mainnetToken(m[1]) })
+    }
     return sendJson(req, res, 404, { error: "unknown endpoint" })
   }
   let path = normalize(decodeURIComponent(url.pathname)).replace(/^(\.\.[/\\])+/, "")
@@ -343,36 +399,41 @@ createServer(async (req, res) => {
   const immutable = path.startsWith("/assets/")
   res.writeHead(200, { ...HEADERS, "Content-Type": TYPES[extname(file)] || "application/octet-stream", "Cache-Control": immutable ? "public, max-age=31536000, immutable" : "no-cache" })
   res.end(readFileSync(file))
-}).listen(PORT, "127.0.0.1", () => console.log("sealed calls site on", PORT, "market", MARKET))
+}).listen(PORT, "127.0.0.1", () => console.log("sealed calls site on", PORT, "market", MARKET, "registry", REGISTRY))
 
 // DEMO_FAKE=N fills the index with N synthetic calls instead of reading the chain, to check paging, sorting and search
 // at a scale the testnet demo does not have. Never set it on the public site.
 if (process.env.DEMO_FAKE) {
   const n = Number(process.env.DEMO_FAKE)
   let seed = 42
-  const rnd = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648)
-  const feeds = Object.keys(FEEDS)
+  const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648
+  const t0 = Math.floor(Date.now() / 1000)
+  const syms = ["BLIQ", "OPBNB", "太羊", "RoboClaw", "PEPE4", "吉祥羊", "MOONCAT", "BR"]
+  syms.forEach((s, i) => {
+    const feed = `0x${(i + 1).toString(16).padStart(4, "0")}${"fe".repeat(18)}`
+    idx.tokens.set(lc(feed), { feed, token: `0x${(i + 1).toString(16).padStart(4, "0")}${"aa".repeat(16)}4444`, symbol: s, name: `${s} token`, quoteSymbol: i % 3 === 2 ? "USDT" : "BNB", graduated: i % 4 === 3, price: 1e-8 * (1 + i), updatedAt: t0 })
+  })
+  const feeds = [...idx.tokens.values()]
   const callers = Array.from({ length: Math.max(5, Math.round(n / 8)) }, (_, i) => `0x${(i + 1).toString(16).padStart(4, "0")}${"ab".repeat(18)}`)
-  const skill = callers.map(() => 0.25 + rnd() * 0.6)
-  const t = Math.floor(Date.now() / 1000)
-  idx.prices = { "BNB/USD": { price: 452.1, updatedAt: t }, "BTC/USD": { price: 46800.5, updatedAt: t }, "ETH/USD": { price: 1550.2, updatedAt: t } }
+  const skill = callers.map(() => 0.2 + rnd() * 0.6)
   callers.forEach((a, i) => i % 3 !== 2 && idx.names.set(lc(a), ["Moon", "Candle", "Whale", "月線", "Kai", "Lin", "Delta", "Sigma"][i % 8] + (i + 1)))
   for (let i = 0; i < n; i++) {
     const k = Math.floor(rnd() ** 1.6 * callers.length)
-    const feed = feeds[i % 3]
-    const asset = FEEDS[feed]
-    const postedAt = t - Math.floor(rnd() * 20 * 86400)
+    const t = feeds[i % feeds.length]
+    const postedAt = t0 - Math.floor(rnd() * 20 * 86400)
     const expiry = postedAt + [3600, 6 * 3600, 86400, 3 * 86400][Math.floor(rnd() * 4)]
-    const live = expiry > t
+    const live = expiry > t0
     const up = rnd() < 0.5
-    const moveBps = 100 + Math.floor(rnd() * 400)
-    const base = idx.prices[asset].price * (0.95 + rnd() * 0.1)
+    const moveBps = 500 + Math.floor(rnd() * 4000)
+    const entry = t.price * (0.6 + rnd() * 0.8)
     const right = rnd() < skill[k]
+    const sign = (up ? 1 : -1) * (right ? 1 : -1)
+    const exit = live ? null : entry * (1 + sign * (moveBps / 10000) * (right ? 1.2 : rnd() * 0.9))
     const price = [0.002, 0.003, 0.005, 0.01][Math.floor(rnd() * 4)]
     idx.calls.set(i, {
-      id: i, caller: callers[k], feed, asset, postedAt, expiry, price, priceWei: String(BigInt(Math.round(price * 1e6)) * 10n ** 12n), bond: Math.max(price, 0.002),
-      buyers: Math.floor(rnd() * 12), status: live ? "Open" : rnd() < 0.03 ? "Void" : right ? "Right" : "Wrong",
-      entryPrice: base, exitPrice: live ? null : base * (1 + (rnd() - 0.5) * 0.04), touches: 2, high: base * (1 + rnd() * 0.03), low: base * (1 - rnd() * 0.03),
+      id: i, caller: callers[k], feed: t.feed, token: t.token, asset: t.symbol, quoteSymbol: t.quoteSymbol, postedAt, expiry, price,
+      priceWei: String(BigInt(Math.round(price * 1e6)) * 10n ** 12n), bond: Math.max(price, 0.002), buyers: Math.floor(rnd() * 12),
+      status: live ? "Open" : rnd() < 0.03 ? "Void" : right ? "Right" : "Wrong", entryPrice: entry, exitPrice: exit,
       revealed: live ? null : { up, moveBps }, handles: { up: "0x" + "0".repeat(64), moveBps: "0x" + "0".repeat(64), right: "0x" + "0".repeat(64) }
     })
   }

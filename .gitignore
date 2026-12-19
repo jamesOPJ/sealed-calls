@@ -32,3 +32,4 @@ spike/
 web/e2e/out/
 web/dist-next/
 web-old/
+scripts/relay-state*.json
