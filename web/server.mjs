@@ -262,7 +262,7 @@ function derive() {
     callers: idx.callers.length,
     tokens: new Set(calls.map((c) => lc(c.token))).size,
     refunded: sum((c) => (c.status === "Wrong" || c.status === "Void" ? c.price * c.buyers : 0)),
-    burned: sum((c) => (c.status === "Wrong" ? c.bond : 0)),
+    burned: sum((c) => (c.status === "Wrong" && c.buyers > 0 ? c.bond : 0)), // an unsold wrong call gets its bond back
     paidToCallers: sum((c) => (c.status === "Right" ? c.price * c.buyers * 0.9 : 0))
   }
   idx.updatedAt = Date.now()

@@ -9,6 +9,7 @@ const BNB = (n: number) => parseEther(String(n));
 const PRICE = (n: number) => BigInt(Math.round(n * 1e6)) * 10n ** 12n;
 const HOUR = 3600n;
 const MIN_BOND = BNB(0.002);
+const POST_FEE = BNB(0.0005);
 const BURN = getAddress('0x000000000000000000000000000000000000dEaD');
 const TOKEN = getAddress('0x00000000000000000000000000000000004c4444'); // a mainnet Four.meme token address
 const OTHER = getAddress('0x0000000000000000000000000000000000007777'); // a token the relay never prices
@@ -27,7 +28,7 @@ void describe('SealedCalls', async function () {
 
   async function setup() {
     const book = await viem.deployContract('PriceBook', [relayer.account.address]);
-    const market = await viem.deployContract('SealedCalls', [treasury.account.address, MIN_BOND, book.address]);
+    const market = await viem.deployContract('SealedCalls', [treasury.account.address, MIN_BOND, POST_FEE, book.address]);
     await book.write.push([[TOKEN], [PRICE(600)], 1n]); // a price from before any call
     return { book, market };
   }
@@ -47,6 +48,7 @@ void describe('SealedCalls', async function () {
   }
 
   const bondFor = (price: bigint) => (price > MIN_BOND ? price : MIN_BOND);
+  const payFor = (price: bigint) => bondFor(price) + POST_FEE; // what a caller sends with a call
 
   async function post(ctx: Ctx, up: boolean, moveBps: number, price = BNB(0.01), hours = 2n): Promise<PostedCall> {
     const now = BigInt(await networkHelpers.time.latest());
@@ -54,7 +56,7 @@ void describe('SealedCalls', async function () {
     const enc = await encryptCall(ctx.market.address, caller.account.address, up, moveBps);
     await ctx.market.write.post([TOKEN, expiry, price, enc.up, enc.move, enc.inputProof], {
       account: caller.account,
-      value: bondFor(price),
+      value: payFor(price),
     });
     const id = (await ctx.market.read.callCount()) - 1n;
     const c = await ctx.market.read.getCall([id]);
@@ -119,19 +121,19 @@ void describe('SealedCalls', async function () {
     const now = BigInt(await networkHelpers.time.latest());
     const expiry = now + 2n * HOUR;
     const enc = await encryptCall(ctx.market.address, caller.account.address, true, 300);
-    await ctx.market.write.post([OTHER, expiry, BNB(0.01), enc.up, enc.move, enc.inputProof], { account: caller.account, value: BNB(0.01) });
+    await ctx.market.write.post([OTHER, expiry, BNB(0.01), enc.up, enc.move, enc.inputProof], { account: caller.account, value: payFor(BNB(0.01)) });
     await ctx.market.write.buy([0n], { account: buyerA.account, value: BNB(0.01) });
     await networkHelpers.time.increaseTo(expiry + 2n * HOUR + 1n);
     const callerBefore = await balance(caller.account.address);
     await ctx.market.write.voidWithoutPrice([0n]);
     assert.equal((await ctx.market.read.getCall([0n])).status, Status.Void);
-    assert.equal(await balance(caller.account.address), callerBefore + BNB(0.01));
+    assert.equal(await balance(caller.account.address), callerBefore + BNB(0.01) + POST_FEE); // bond and fee back
     await ctx.market.write.refund([0n, buyerA.account.address]);
     assert.equal(await balance(ctx.market.address), 0n);
     const enc2 = await encryptCall(ctx.market.address, caller.account.address, true, 300);
     const later = BigInt(await networkHelpers.time.latest()) + 2n * HOUR;
     await assert.rejects(
-      ctx.market.write.post([ZERO, later, BNB(0.01), enc2.up, enc2.move, enc2.inputProof], { account: caller.account, value: BNB(0.01) }),
+      ctx.market.write.post([ZERO, later, BNB(0.01), enc2.up, enc2.move, enc2.inputProof], { account: caller.account, value: payFor(BNB(0.01)) }),
     );
   });
 
@@ -165,24 +167,24 @@ void describe('SealedCalls', async function () {
     );
   });
 
-  void it('takes exactly the bond and exactly the price', async function () {
+  void it('takes exactly the bond plus the posting fee, and exactly the price', async function () {
     const ctx = await setup();
     const now = BigInt(await networkHelpers.time.latest());
     const enc = await encryptCall(ctx.market.address, caller.account.address, true, 200);
     const send = (value: bigint) =>
       ctx.market.write.post([TOKEN, now + 2n * HOUR, BNB(0.01), enc.up, enc.move, enc.inputProof], { account: caller.account, value });
-    await assert.rejects(send(BNB(0.009)));
-    await assert.rejects(send(BNB(0.011)));
-    await send(BNB(0.01));
+    await assert.rejects(send(BNB(0.01))); // the bond without the fee
+    await assert.rejects(send(payFor(BNB(0.01)) + 1n));
+    await send(payFor(BNB(0.01)));
     await assert.rejects(ctx.market.write.buy([0n], { account: buyerA.account, value: BNB(0.005) }));
     await assert.rejects(ctx.market.write.buy([0n], { account: buyerA.account, value: BNB(0.02) }));
     await ctx.market.write.buy([0n], { account: buyerA.account, value: BNB(0.01) });
-    assert.equal(await balance(ctx.market.address), BNB(0.02));
+    assert.equal(await balance(ctx.market.address), BNB(0.02) + POST_FEE);
   });
 
   // ---------------------------------------------------------------- verdicts and money
 
-  void it('right call: caller gets the fees minus 10% plus the bond back', async function () {
+  void it('right call: caller gets the fees minus 10% plus the bond back; the treasury gets 10% and the posting fee', async function () {
     const ctx = await setup();
     const call = await post(ctx, true, 200, BNB(0.01));
     await ctx.market.write.buy([call.id], { account: buyerA.account, value: BNB(0.01) });
@@ -195,24 +197,28 @@ void describe('SealedCalls', async function () {
 
     assert.equal((await ctx.market.read.getCall([call.id])).status, Status.Right);
     assert.equal(await balance(caller.account.address), callerBefore + BNB(0.01) + BNB(0.018));
-    assert.equal(await balance(treasury.account.address), treasuryBefore + BNB(0.002));
+    assert.equal(await balance(treasury.account.address), treasuryBefore + BNB(0.002) + POST_FEE);
     assert.equal(await balance(ctx.market.address), 0n);
     assert.deepEqual(await ctx.market.read.recordOf([caller.account.address]), { posted: 1, right: 1, wrong: 0, voided: 0 });
     await assert.rejects(ctx.market.write.refund([call.id, buyerA.account.address]));
   });
 
-  void it('wrong call: buyers are refunded in full and the bond is burned', async function () {
+  void it('wrong call that was sold: buyers are refunded in full and the bond is burned', async function () {
     const ctx = await setup();
     const call = await post(ctx, true, 200, BNB(0.01));
     await ctx.market.write.buy([call.id], { account: buyerA.account, value: BNB(0.01) });
     const buyerBefore = await balance(buyerA.account.address);
     const burnBefore = await balance(BURN);
+    const callerBefore = await balance(caller.account.address);
+    const treasuryBefore = await balance(treasury.account.address);
 
     await settleWith(ctx, call, 600, 611); // +1.83% < 2%
     assert.equal(await finalize(ctx, call.id), false);
 
     assert.equal((await ctx.market.read.getCall([call.id])).status, Status.Wrong);
     assert.equal(await balance(BURN), burnBefore + BNB(0.01));
+    assert.equal(await balance(caller.account.address), callerBefore);
+    assert.equal(await balance(treasury.account.address), treasuryBefore + POST_FEE);
     await ctx.market.write.refund([call.id, buyerA.account.address], { account: outsider.account });
     assert.equal(await balance(buyerA.account.address), buyerBefore + BNB(0.01));
     assert.equal(await balance(ctx.market.address), 0n);
@@ -231,7 +237,7 @@ void describe('SealedCalls', async function () {
     assert.equal(await finalize(ctx, call.id), false);
   });
 
-  void it('down call is judged on the fall, and an unsold wrong call still counts and burns the minimum bond', async function () {
+  void it('down call is judged on the fall; an unsold wrong call still counts, its bond goes back and the fee is kept', async function () {
     const ctx = await setup();
     const right = await post(ctx, false, 150, BNB(0.001));
     await settleWith(ctx, right, 600, 590); // -1.67%
@@ -239,9 +245,14 @@ void describe('SealedCalls', async function () {
 
     const burnBefore = await balance(BURN);
     const wrong = await post(ctx, false, 150, BNB(0.001));
+    const callerBefore = await balance(caller.account.address);
+    const treasuryBefore = await balance(treasury.account.address);
     await settleWith(ctx, wrong, 600, 605); // went up
     assert.equal(await finalize(ctx, wrong.id), false);
-    assert.equal(await balance(BURN), burnBefore + MIN_BOND);
+    assert.equal(await balance(BURN), burnBefore);
+    assert.equal(await balance(caller.account.address), callerBefore + MIN_BOND);
+    assert.equal(await balance(treasury.account.address), treasuryBefore + POST_FEE);
+    assert.equal(await balance(ctx.market.address), 0n);
     assert.deepEqual(await ctx.market.read.recordOf([caller.account.address]), { posted: 2, right: 1, wrong: 1, voided: 0 });
   });
 
@@ -324,7 +335,7 @@ void describe('SealedCalls', async function () {
 
     const c = await ctx.market.read.getCall([call.id]);
     assert.equal(c.status, Status.Void);
-    assert.equal(await balance(caller.account.address), callerBefore + BNB(0.01));
+    assert.equal(await balance(caller.account.address), callerBefore + BNB(0.01) + POST_FEE); // bond and fee back
     await ctx.market.write.refund([call.id, buyerA.account.address]);
     assert.equal(await balance(ctx.market.address), 0n);
     assert.deepEqual(await ctx.market.read.recordOf([caller.account.address]), { posted: 1, right: 0, wrong: 0, voided: 1 });
@@ -376,7 +387,7 @@ void describe('SealedCalls', async function () {
     const now = BigInt(await networkHelpers.time.latest());
     const expiry = now + 2n * HOUR;
     const enc = await encryptCall(ctx.market.address, hostileCaller.address, true, 200);
-    await hostileCaller.write.post([TOKEN, expiry, BNB(0.01), enc.up, enc.move, enc.inputProof], { value: BNB(0.01) });
+    await hostileCaller.write.post([TOKEN, expiry, BNB(0.01), enc.up, enc.move, enc.inputProof], { value: payFor(BNB(0.01)) });
     await hostileBuyer.write.buy([0n], { value: BNB(0.01) });
     await ctx.market.write.buy([0n], { account: buyerA.account, value: BNB(0.01) });
     await hostileCaller.write.setMode([2]); // burns all gas on receive
@@ -390,7 +401,7 @@ void describe('SealedCalls', async function () {
     const { gasUsed } = await publicClient.getTransactionReceipt({ hash: settleTx });
     assert.ok(gasUsed < 500_000n, `settling cost ${gasUsed} gas: a hostile recipient must not make it expensive`);
     assert.equal((await ctx.market.read.getCall([0n])).status, Status.Void);
-    assert.equal(await ctx.market.read.owed([hostileCaller.address]), BNB(0.01));
+    assert.equal(await ctx.market.read.owed([hostileCaller.address]), payFor(BNB(0.01)));
 
     // The honest buyer is refunded; the hostile buyer's refund is held, not lost.
     const before = await balance(buyerA.account.address);
@@ -440,14 +451,14 @@ void describe('SealedCalls', async function () {
     const now = BigInt(await networkHelpers.time.latest());
     const enc = await encryptCall(ctx.market.address, caller.account.address, true, 200);
     const args = (feed: Hex, expiry: bigint, price: bigint) =>
-      ctx.market.write.post([feed, expiry, price, enc.up, enc.move, enc.inputProof], { account: caller.account, value: bondFor(price) });
+      ctx.market.write.post([feed, expiry, price, enc.up, enc.move, enc.inputProof], { account: caller.account, value: payFor(price) });
     await assert.rejects(args(TOKEN, now + HOUR - 60n, BNB(0.01)));
     await assert.rejects(args(TOKEN, now + 31n * 24n * HOUR, BNB(0.01)));
     await assert.rejects(args(TOKEN, now + 2n * HOUR, 0n));
     await assert.rejects(
       ctx.market.write.post([TOKEN, now + 2n * HOUR, BNB(0.01), enc.up, enc.move, enc.inputProof], {
         account: outsider.account,
-        value: BNB(0.01),
+        value: payFor(BNB(0.01)),
       }),
     );
   });

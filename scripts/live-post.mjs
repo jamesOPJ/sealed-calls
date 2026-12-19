@@ -23,10 +23,11 @@ const { encryptedValues, inputProof } = await f.encryptValues({
 console.log(t(), "encrypted, proof", inputProof.length / 2 - 1, "bytes")
 const block = await publicClient.getBlock()
 const expiry = block.timestamp + BigInt(Math.round(hours * 3600)) + 120n
+const [minBond, postFee] = await Promise.all(["minBond", "postFee"].map((functionName) => publicClient.readContract({ address: MARKET, abi: marketAbi, functionName })))
 const posted = await send(walletFor(caller), {
   address: MARKET, abi: marketAbi, functionName: "post",
   args: [token, expiry, price, handleOf(encryptedValues[0]), handleOf(encryptedValues[1]), inputProof],
-  value: price > 2_000_000_000_000_000n ? price : 2_000_000_000_000_000n // bond = max(price, minBond)
+  value: (price > minBond ? price : minBond) + postFee // bond = max(price, minBond), plus the posting fee
 })
 const id = (await publicClient.readContract({ address: MARKET, abi: marketAbi, functionName: "callCount" })) - 1n
 console.log(t(), "posted call", id, "tx", posted.hash, "gas", posted.gasUsed)

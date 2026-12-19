@@ -11,10 +11,12 @@ interface IPriceBook {
 }
 
 /// @title Sealed Calls: paid memecoin calls that stay encrypted while they are for sale, and are free when wrong
-/// @notice A caller posts an encrypted call (direction and minimum move) on a Four.meme token and locks a bond in BNB.
-///         Buyers pay BNB to decrypt it. At the end the contract compares the call with the token's price under FHE,
-///         then decrypts the result together with the call itself, so everyone can check the verdict. Right: the caller
-///         is paid. Wrong: every buyer is refunded and the bond is burned.
+/// @notice A caller posts an encrypted call (direction and minimum move) on a Four.meme token, locks a bond in BNB and
+///         pays a small fixed posting fee. Buyers pay BNB to decrypt it. At the end the contract compares the call with
+///         the token's price under FHE, then decrypts the result together with the call itself, so everyone can check
+///         the verdict. Right: the caller is paid. Wrong: every buyer is refunded, and the bond is burned if anyone
+///         bought; with no buyers nobody was misled, so the bond goes back. The posting fee is what every judged call
+///         costs, right or wrong, so a record cannot be farmed for free; it is returned with everything else on a void.
 /// @dev No owner, no upgrade, no admin withdrawal. Prices come from the PriceBook (relayed from mainnet): the relayer is
 ///      the one trusted party, and every round it pushes names the mainnet block it read. Any token address can be
 ///      called; a token the relayer never prices gets no rounds, and its calls are voided and refunded.
@@ -68,6 +70,9 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
 
     address public immutable treasury;
     uint128 public immutable minBond;
+    /// @notice Paid with every call on top of the bond. Goes to the treasury once the call is judged (right or
+    ///         wrong); returned on a void.
+    uint128 public immutable postFee;
     IPriceBook public immutable priceBook;
 
     Call[] private _calls;
@@ -111,9 +116,10 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
     error BadName();
     error NameTaken();
 
-    constructor(address treasury_, uint128 minBond_, IPriceBook priceBook_) {
+    constructor(address treasury_, uint128 minBond_, uint128 postFee_, IPriceBook priceBook_) {
         treasury = treasury_;
         minBond = minBond_;
+        postFee = postFee_;
         priceBook = priceBook_;
     }
 
@@ -135,7 +141,8 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
     // ------------------------------------------------------------------ caller
 
     /// @notice Post a call on a token (its BNB Chain mainnet address). `up` and `moveBps` come encrypted with one input
-    ///         proof; the token, expiry and price are public. Send the bond with the call: max(price, minBond).
+    ///         proof; the token, expiry and price are public. Send the bond and the posting fee with the call:
+    ///         max(price, minBond) + postFee.
     function post(
         address token,
         uint64 expiry,
@@ -148,7 +155,7 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
         if (expiry < block.timestamp + MIN_DURATION || expiry > block.timestamp + MAX_DURATION) revert BadExpiry();
         if (price == 0) revert ZeroPrice();
         uint128 bond = price > minBond ? price : minBond;
-        if (msg.value != bond) revert WrongAmount(bond);
+        if (msg.value != uint256(bond) + postFee) revert WrongAmount(uint256(bond) + postFee);
         uint64 until = runningUntil[msg.sender][token];
         if (block.timestamp < until) revert CallRunning(until);
 
@@ -250,7 +257,8 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
     }
 
     /// @notice Step 2: submit the decrypted result and the decrypted call (right, up, moveBps, in that order) with the
-    ///         KMS proof. Pays the caller or burns the bond, and publishes the call so anyone can check the verdict.
+    ///         KMS proof. Pays the caller, or burns the bond of a wrong call that was sold, and publishes the call so
+    ///         anyone can check the verdict.
     function finalize(uint256 id, bytes calldata abiEncodedCleartexts, bytes calldata decryptionProof) external nonReentrant {
         Call storage c = _calls[id];
         if (c.status != Status.Settling) revert NotSettling();
@@ -269,13 +277,15 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
             uint256 fees = uint256(c.price) * c.buyers;
             uint256 platformCut = (fees * PLATFORM_FEE_BPS) / 10_000;
             emit Resolved(id, Status.Right);
-            if (platformCut > 0) _pay(treasury, platformCut);
+            if (platformCut + postFee > 0) _pay(treasury, platformCut + postFee);
             _pay(c.caller, uint256(c.bond) + fees - platformCut);
         } else {
             c.status = Status.Wrong;
             r.wrong += 1;
             emit Resolved(id, Status.Wrong);
-            _pay(BURN_ADDRESS, c.bond);
+            if (postFee > 0) _pay(treasury, postFee);
+            // Buyers are refunded either way. A sold wrong call costs the caller the bond; an unsold one only counts.
+            _pay(c.buyers > 0 ? BURN_ADDRESS : c.caller, c.bond);
         }
     }
 
@@ -332,7 +342,7 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
         c.status = Status.Void;
         _records[c.caller].voided += 1;
         emit Resolved(id, Status.Void);
-        _pay(c.caller, c.bond);
+        _pay(c.caller, uint256(c.bond) + postFee);
     }
 
     /// @dev Sends BNB with a gas cap; if the recipient rejects it or runs out of gas, the amount is kept for withdraw(),

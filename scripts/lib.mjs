@@ -9,8 +9,8 @@ import { createFhevmClient, setFhevmRuntimeConfig } from "@fhevm/sdk/viem"
 export const RPC = process.env.BSC_TESTNET_RPC_URL || "https://bsc-testnet.publicnode.com"
 // DEPLOYMENT_ID picks another ignition deployment folder (default chain-97); MARKET_ADDRESS overrides it outright.
 export const DEPLOY = JSON.parse(readFileSync(new URL(`../ignition/deployments/${process.env.DEPLOYMENT_ID || "chain-97"}/deployed_addresses.json`, import.meta.url)))
-// The current deployment is SealedCallsBookModule (Four.meme tokens, one price book, judged at expiry).
-export const MARKET = process.env.MARKET_ADDRESS || DEPLOY["SealedCallsBookModule#SealedCalls"]
+// The current deployment is SealedCallsFeeModule (Four.meme tokens, one price book, judged at expiry, posting fee).
+export const MARKET = process.env.MARKET_ADDRESS || DEPLOY["SealedCallsFeeModule#SealedCalls"]
 export const PRICEBOOK = process.env.PRICEBOOK_ADDRESS || DEPLOY["SealedCallsBookModule#PriceBook"]
 export const marketAbi = JSON.parse(readFileSync(new URL("../artifacts/contracts/SealedCalls.sol/SealedCalls.json", import.meta.url))).abi
 export const priceBookAbi = JSON.parse(readFileSync(new URL("../artifacts/contracts/feeds/PriceBook.sol/PriceBook.json", import.meta.url))).abi

@@ -1,7 +1,7 @@
 import { createPublicClient, createWalletClient, custom, http, formatEther, parseEther, keccak256, toBytes, isAddress, parseAbi, BaseError, ContractFunctionRevertedError } from "viem"
 import { bscTestnet as chain, bsc, sepolia as viemSepolia } from "viem/chains"
 import artifact from "../../artifacts/contracts/SealedCalls.sol/SealedCalls.json"
-import { RPC, SEPOLIA_RPC, EXPLORER, SOURCIFY, REPO, FAUCET, MIN_BOND_BNB, MAINNET_RPC, MAINNET_EXPLORER, FOURMEME_HELPER3, fourMemeTokenUrl, pancakeSwapUrl } from "./config.js"
+import { RPC, SEPOLIA_RPC, EXPLORER, SOURCIFY, REPO, FAUCET, MIN_BOND_BNB, POST_FEE_BNB, MAINNET_RPC, MAINNET_EXPLORER, FOURMEME_HELPER3, fourMemeTokenUrl, pancakeSwapUrl } from "./config.js"
 
 const abi = artifact.abi
 const helperAbi = parseAbi([
@@ -341,7 +341,7 @@ function callCard(c, { hideCaller = false } = {}) {
   }
   let outcome = ""
   if (c.status === "Right") outcome = `<div class="result right">✓ At the target when it ended<small>The caller earned ${bnb(c.price * c.buyers * 0.9)} and got the bond back.</small></div>`
-  if (c.status === "Wrong") outcome = `<div class="result wrong">✗ Not at the target when it ended<small>${c.buyers ? `${c.buyers} buyer${c.buyers === 1 ? "" : "s"} refunded, ` : ""}${bnb(c.bond)} bond burned.${paid ? ` You got your ${bnb(c.price)} back${c.refundSent ? "" : " (sending)"}.` : ""}</small></div>`
+  if (c.status === "Wrong") outcome = `<div class="result wrong">✗ Not at the target when it ended<small>${c.buyers ? `${c.buyers} buyer${c.buyers === 1 ? "" : "s"} refunded, ${bnb(c.bond)} bond burned.` : "Nobody had bought it, so the bond went back to the caller. It still counts as wrong."}${paid ? ` You got your ${bnb(c.price)} back${c.refundSent ? "" : " (sending)"}.` : ""}</small></div>`
   if (c.status === "Void") outcome = `<div class="result void">No price in time: everyone refunded<small>This call does not count.</small></div>`
   if (!live && (c.status === "Open" || c.status === "Settling")) outcome = `<div class="result wait">Ended. Result in a few minutes<small>Waiting for the first price after the end, then the result and the call are published.</small></div>`
 
@@ -516,6 +516,7 @@ function updatePreview() {
   const move = Math.max(1, formMove() || 0)
   const price = formPrice() || 0
   const bond = Math.max(price, MIN_BOND_BNB)
+  const total = bond + POST_FEE_BNB
   const ends = now() + S.form.hours * 3600
   const target = t?.price ? t.price * (1 + ((S.form.up ? 1 : -1) * move) / 100) : null
   $("postPreview").innerHTML = `<h3>Your call, as buyers will read it</h3>
@@ -526,10 +527,12 @@ function updatePreview() {
     </div>`
   $("postCosts").innerHTML = `<h3>Money</h3>
     <dl>
-      <dt>You send now (bond)</dt><dd><b>${bnb(bond)}</b></dd>
+      <dt>You send now</dt><dd><b>${bnb(total)}</b><br><small>bond ${bnb(bond)} + posting fee ${bnb(POST_FEE_BNB)}</small></dd>
       <dt>Each buyer pays</dt><dd>${bnb(price)}</dd>
       <dt>If you are right</dt><dd>bond back + 90% of sales</dd>
-      <dt>If you are wrong</dt><dd>bond burned, buyers refunded</dd>
+      <dt>Wrong, nobody bought</dt><dd>bond back</dd>
+      <dt>Wrong, someone bought</dt><dd>bond burned, buyers refunded</dd>
+      <dt>Posting fee</dt><dd>kept, right or wrong</dd>
       <dt>Network fee</dt><dd>under 0.0001 tBNB</dd>
     </dl>`
   const b = $("postBtn")
@@ -538,7 +541,7 @@ function updatePreview() {
     b.disabled = false
     b.onclick = () => connect()
   } else {
-    b.textContent = t ? `Encrypt and post · ${bnb(bond)}` : "Pick a token first"
+    b.textContent = t ? `Encrypt and post · ${bnb(total)}` : "Pick a token first"
     b.disabled = !t
     b.onclick = post
   }
@@ -936,12 +939,14 @@ async function post() {
   const price = parseEther(String(priceNum))
   const minBond = parseEther(String(MIN_BOND_BNB))
   const bond = price > minBond ? price : minBond
-  const job = progress("Posting your call", ["Check the rules", "Load encryption (first time only)", "Encrypt your call in this browser", `Send it with the ${bnb(formatEther(bond))} bond (confirm in your wallet)`, "Wait for the block"])
+  const shownTotal = bond + parseEther(String(POST_FEE_BNB))
+  const job = progress("Posting your call", ["Check the rules", "Load encryption (first time only)", "Encrypt your call in this browser", `Send it with ${bnb(formatEther(shownTotal))}: bond + posting fee (confirm in your wallet)`, "Wait for the block"])
   try {
     job.step(0)
+    const total = bond + (await publicClient.readContract({ address: S.market, abi, functionName: "postFee" }))
     const until = await publicClient.readContract({ address: S.market, abi, functionName: "runningUntil", args: [S.account, t.token] })
     if (Number(until) > now()) throw new Error(`You already have a running ${t.symbol} call until ${when(Number(until))}. One at a time per token.`)
-    if ((S.balance ?? 0n) < bond + parseEther("0.0003")) throw new Error(`This wallet needs ${bnb(formatEther(bond))} plus a small fee. Get test BNB from ${FAUCET}`)
+    if ((S.balance ?? 0n) < total + parseEther("0.0003")) throw new Error(`This wallet needs ${bnb(formatEther(total))} plus a small network fee. Get test BNB from ${FAUCET}`)
     job.step(1)
     const f = await getFhevm()
     job.step(2, "10 to 40 seconds. Only the encrypted value and a proof leave this browser.")
@@ -952,7 +957,7 @@ async function post() {
     const block = await publicClient.getBlock()
     const expiry = block.timestamp + BigInt(S.form.hours * 3600) + 180n
     job.step(3)
-    const hash = await write({ functionName: "post", args: [t.token, expiry, price, h(encryptedValues[0]), h(encryptedValues[1]), inputProof], value: bond })
+    const hash = await write({ functionName: "post", args: [t.token, expiry, price, h(encryptedValues[0]), h(encryptedValues[1]), inputProof], value: total })
     job.step(4)
     await waitTx(hash)
     job.done(`<p class="msg good">Posted. It is live now; the start price is the next relayed price.</p><button class="primary" id="seeMine">See my call</button>`)

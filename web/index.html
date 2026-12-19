@@ -157,11 +157,11 @@
     <div class="section-head"><h2>How it works</h2></div>
     <div class="how">
       <ol class="how-steps">
-        <li><strong>Post.</strong> A caller picks a Four.meme token, up or down, a minimum move and an end time. Direction and move are encrypted in the browser with Zama FHE. The caller locks a bond in BNB: the price, at least 0.002 tBNB.</li>
+        <li><strong>Post.</strong> A caller picks a Four.meme token, up or down, a minimum move and an end time. Direction and move are encrypted in the browser with Zama FHE. The caller locks a bond in BNB (the price, at least 0.002 tBNB) and pays a 0.0005 tBNB posting fee.</li>
         <li><strong>Unlock.</strong> A buyer pays the price. In the same transaction the contract gives that wallet the right to decrypt the call; the buyer signs one free message and reads it in the browser, with a button to trade the token on Four.meme.</li>
         <li><strong>End.</strong> The call is judged on two prices only: the first price after it was posted and the first price after it ended. The contract compares them with the encrypted call without decrypting it.</li>
         <li><strong>Settle and publish.</strong> The result and the call itself are decrypted together and come back with signatures from Zama's key holders, which the contract verifies. From then on anyone can read the call and check the verdict.</li>
-        <li><strong>Pay out.</strong> Right: the caller gets the bond back plus what buyers paid, minus 10%. Wrong: every buyer gets their BNB back and the bond is burned. Nobody profits from a wrong call. No price for 2 hours: everything is refunded and the call does not count.</li>
+        <li><strong>Pay out.</strong> Right: the caller gets the bond back plus what buyers paid, minus 10%. Wrong: every buyer gets their BNB back; the bond is burned if anyone bought, and goes back to the caller if nobody did. Nobody profits from a wrong call. The posting fee is kept either way, so a record cannot be built for free. No price for 2 hours: everything is refunded and the call does not count.</li>
       </ol>
       <div class="how-cards">
         <div class="card">

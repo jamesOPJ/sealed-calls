@@ -16,6 +16,8 @@ const MAINNET_RPC = process.env.MAINNET_RPC || "https://bsc-rpc.publicnode.com"
 const LOOP_MS = Number(process.env.RELAY_LOOP_MS || 15_000)
 const MAX_TOKENS_PER_PUSH = Number(process.env.MAX_TOKENS_PER_PUSH || 40)
 const MAX_ROUND_DELAY = 7200n
+// One relay can serve several markets that share the price book (an older deployment finishing its calls).
+const MARKETS = (process.env.RELAY_MARKETS || MARKET).split(",").map((a) => a.trim()).filter(Boolean)
 const STATE = new URL(`./relay-state-${PRICEBOOK.toLowerCase()}.json`, import.meta.url)
 
 const mainnet = createPublicClient({ chain: bsc, transport: http(MAINNET_RPC, { timeout: 20_000 }) })
@@ -35,12 +37,14 @@ const mainnetPrice = priceReader(mainnet, pools)
 // ended with no round after its end yet (its end price). Calls more than 2 hours past their end are left to void.
 async function tokensNeedingARound() {
   const now = BigInt(Math.floor(Date.now() / 1000))
-  const count = Number(await publicClient.readContract({ address: MARKET, abi: marketAbi, functionName: "callCount" }))
   const open = []
-  for (let k = 0; k < count; k += 200) {
-    const ids = [...Array(Math.min(200, count - k)).keys()].map((i) => BigInt(k + i))
-    const calls = await publicClient.multicall({ contracts: ids.map((id) => ({ address: MARKET, abi: marketAbi, functionName: "getCall", args: [id] })), allowFailure: false })
-    for (const c of calls) if (c.status === 0 && now <= c.expiry + MAX_ROUND_DELAY) open.push(c)
+  for (const market of MARKETS) {
+    const count = Number(await publicClient.readContract({ address: market, abi: marketAbi, functionName: "callCount" }))
+    for (let k = 0; k < count; k += 200) {
+      const ids = [...Array(Math.min(200, count - k)).keys()].map((i) => BigInt(k + i))
+      const calls = await publicClient.multicall({ contracts: ids.map((id) => ({ address: market, abi: marketAbi, functionName: "getCall", args: [id] })), allowFailure: false })
+      for (const c of calls) if (c.status === 0 && now <= c.expiry + MAX_ROUND_DELAY) open.push(c)
+    }
   }
   const tokens = [...new Set(open.map((c) => c.token.toLowerCase()))].filter((t) => !state.rejected[t])
   if (!tokens.length) return []

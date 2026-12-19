@@ -7,5 +7,7 @@
   "SealedCallsMemeModule#FeedRegistry": "0xD6dAe9A2013d162A567F28bFC50A6342518663F2",
   "SealedCallsMemeModule#SealedCalls": "0x7aAb8EaF64c6ecD182D4C63b885d4dCa21D1b836",
   "SealedCallsBookModule#PriceBook": "0x2069800F1AE20E4cba1f06cb7b6d168067fA76b8",
-  "SealedCallsBookModule#SealedCalls": "0x551E8b273f50984Ca4dbD56FCd404214a3423514"
+  "SealedCallsBookModule#SealedCalls": "0x551E8b273f50984Ca4dbD56FCd404214a3423514",
+  "SealedCallsFeeModule#PriceBook": "0x2069800F1AE20E4cba1f06cb7b6d168067fA76b8",
+  "SealedCallsFeeModule#SealedCalls": "0xc5a26D0AC645c71174d0dCbF1195ff8d9c2f0a2a"
 }
