@@ -1,21 +1,55 @@
-import { createPublicClient, createWalletClient, custom, http, formatEther, parseEther, keccak256, toBytes, isAddress, parseAbi, parseEventLogs, BaseError, ContractFunctionRevertedError } from "viem"
-import { bscTestnet as chain, bsc, sepolia as viemSepolia } from "viem/chains"
-import artifact from "../../artifacts/contracts/SealedCalls.sol/SealedCalls.json"
-import { RPC, SEPOLIA_RPC, EXPLORER, SOURCIFY, REPO, FAUCET, MIN_BOND_BNB, POST_FEE_BNB, MAINNET_RPC, MAINNET_EXPLORER, FOURMEME_HELPER3, fourMemeTokenUrl, pancakeSwapUrl } from "./config.js"
+import {
+  createPublicClient,
+  createWalletClient,
+  custom,
+  http,
+  formatEther,
+  parseEther,
+  keccak256,
+  toBytes,
+  isAddress,
+  parseAbi,
+  parseEventLogs,
+  BaseError,
+  ContractFunctionRevertedError,
+} from 'viem';
+import { bscTestnet as chain, bsc, sepolia as viemSepolia } from 'viem/chains';
+import artifact from '../../artifacts/contracts/SealedCalls.sol/SealedCalls.json';
+import {
+  RPC,
+  SEPOLIA_RPC,
+  EXPLORER,
+  SOURCIFY,
+  REPO,
+  FAUCET,
+  MIN_BOND_BNB,
+  POST_FEE_BNB,
+  MAINNET_RPC,
+  MAINNET_EXPLORER,
+  FOURMEME_HELPER3,
+  fourMemeTokenUrl,
+  pancakeSwapUrl,
+} from './config.js';
 
-const abi = artifact.abi
+const abi = artifact.abi;
 const helperAbi = parseAbi([
-  "function tryBuy(address token, uint256 amount, uint256 funds) view returns (address tokenManager, address quote, uint256 estimatedAmount, uint256 estimatedCost, uint256 estimatedFee, uint256 amountMsgValue, uint256 amountApproval, uint256 amountFunds)"
-])
-const managerAbi = parseAbi(["function buyTokenAMAP(address token, address to, uint256 funds, uint256 minAmount) payable"])
-const $ = (id) => document.getElementById(id)
-const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c])
-const short = (a) => `${a.slice(0, 6)}…${a.slice(-4)}`
-const same = (a, b) => !!a && !!b && a.toLowerCase() === b.toLowerCase()
-const publicClient = createPublicClient({ chain, transport: http(RPC) })
-const mainnetClient = createPublicClient({ chain: bsc, transport: http(MAINNET_RPC) })
-const PAGE = 24
-const ZERO = "0x0000000000000000000000000000000000000000"
+  'function tryBuy(address token, uint256 amount, uint256 funds) view returns (address tokenManager, address quote, uint256 estimatedAmount, uint256 estimatedCost, uint256 estimatedFee, uint256 amountMsgValue, uint256 amountApproval, uint256 amountFunds)',
+]);
+const managerAbi = parseAbi([
+  'function buyTokenAMAP(address token, address to, uint256 funds, uint256 minAmount) payable',
+]);
+const $ = (id) => document.getElementById(id);
+const esc = (s) =>
+  String(s ?? '').replace(
+    /[&<>"']/g,
+    (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c],
+  );
+const short = (a) => `${a.slice(0, 6)}…${a.slice(-4)}`;
+const same = (a, b) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
+const publicClient = createPublicClient({ chain, transport: http(RPC) });
+const mainnetClient = createPublicClient({ chain: bsc, transport: http(MAINNET_RPC) });
+const PAGE = 24;
+const ZERO = '0x0000000000000000000000000000000000000000';
 
 const S = {
   summary: null,
@@ -23,429 +57,473 @@ const S = {
   priceBook: null,
   account: null,
   balance: null,
-  myName: "",
+  myName: '',
   owed: 0n,
   bought: new Set(), // paid in this session, before the server has indexed it
   decrypted: new Map(), // call id -> { up, moveBps } read in this browser tab (kept across a wallet switch, see rememberRead)
-  calls: { status: "open", token: "all", sort: "ending", q: "", items: [], total: 0 },
-  callers: { min: 0, sort: "rank", q: "", items: [], total: 0 },
-  profile: { address: null, status: "open", items: [], total: 0, info: null, streak: [] },
+  calls: { status: 'open', token: 'all', sort: 'ending', q: '', items: [], total: 0 },
+  callers: { min: 0, sort: 'rank', q: '', items: [], total: 0 },
+  profile: { address: null, status: 'open', items: [], total: 0, info: null, streak: [] },
   single: { id: null, call: null },
-  form: { token: null, up: true, hours: 24 }
-}
+  form: { token: null, up: true, hours: 24 },
+};
 
 // ---------------------------------------------------------------- formatting
 
-const now = () => Date.now() / 1000
-const bnb = (v) => `${Number(v).toLocaleString("en-US", { maximumFractionDigits: 4 })} tBNB`
-const SUB = "₀₁₂₃₄₅₆₇₈₉"
+const now = () => Date.now() / 1000;
+const bnb = (v) => `${Number(v).toLocaleString('en-US', { maximumFractionDigits: 4 })} tBNB`;
+const SUB = '₀₁₂₃₄₅₆₇₈₉';
 // Memecoin prices are tiny: 0.00000001311 is shown as 0.0₇1311 (seven zeros after the point).
 function fmtP(p) {
-  if (p == null || !Number.isFinite(p)) return "—"
-  if (p >= 1) return p.toLocaleString("en-US", { maximumFractionDigits: 4 })
-  if (p >= 0.001) return p.toPrecision(4)
-  const s = p.toExponential(3) // e.g. 1.311e-8
-  const [m, e] = s.split("e")
-  const zeros = -Number(e) - 1
-  const digits = m.replace(".", "").replace(/0+$/, "") || "0"
-  return `0.0${String(zeros).split("").map((d) => SUB[d]).join("")}${digits}`
+  if (p == null || !Number.isFinite(p)) return '—';
+  if (p >= 1) return p.toLocaleString('en-US', { maximumFractionDigits: 4 });
+  if (p >= 0.001) return p.toPrecision(4);
+  const s = p.toExponential(3); // e.g. 1.311e-8
+  const [m, e] = s.split('e');
+  const zeros = -Number(e) - 1;
+  const digits = m.replace('.', '').replace(/0+$/, '') || '0';
+  return `0.0${String(zeros)
+    .split('')
+    .map((d) => SUB[d])
+    .join('')}${digits}`;
 }
-const priceText = (p, quote) => `${fmtP(p)} ${esc(quote || "BNB")}`
-const when = (ts) => new Date(ts * 1000).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })
-const pctMove = (bps) => `${(bps / 100).toFixed(bps % 100 ? 2 : 0)}%`
+const priceText = (p, quote) => `${fmtP(p)} ${esc(quote || 'BNB')}`;
+const when = (ts) =>
+  new Date(ts * 1000).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+const pctMove = (bps) => `${(bps / 100).toFixed(bps % 100 ? 2 : 0)}%`;
 function span(sec) {
-  const m = Math.max(1, Math.round(Math.abs(sec) / 60))
-  if (m < 60) return `${m}m`
-  const h = Math.floor(m / 60)
-  if (h < 24) return `${h}h ${m % 60}m`
-  return `${Math.floor(h / 24)}d ${h % 24}h`
+  const m = Math.max(1, Math.round(Math.abs(sec) / 60));
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ${m % 60}m`;
+  return `${Math.floor(h / 24)}d ${h % 24}h`;
 }
-const pct = (x) => (x == null ? "—" : `${Math.round(x * 100)}%`)
-const signed = (x) => (x > 0 ? `+${x}` : `${x}`)
-const hue = (addr, i) => parseInt(addr.slice(2 + i * 6, 8 + i * 6), 16) % 360
-function avatar(addr, name, cls = "") {
-  const letter = [...((name || "").trim())][0] || addr.slice(2, 3)
-  return `<span class="avatar ${cls}" style="--h1:${hue(addr, 0)};--h2:${hue(addr, 1)}">${esc(letter.toUpperCase())}</span>`
+const pct = (x) => (x == null ? '—' : `${Math.round(x * 100)}%`);
+const signed = (x) => (x > 0 ? `+${x}` : `${x}`);
+const hue = (addr, i) => parseInt(addr.slice(2 + i * 6, 8 + i * 6), 16) % 360;
+function avatar(addr, name, cls = '') {
+  const letter = [...(name || '').trim()][0] || addr.slice(2, 3);
+  return `<span class="avatar ${cls}" style="--h1:${hue(addr, 0)};--h2:${hue(addr, 1)}">${esc(letter.toUpperCase())}</span>`;
 }
-const isLive = (c) => c.status === "Open" && c.expiry > now()
-const startOf = (c) => c.entryPrice ?? c.startPreview ?? null
+const isLive = (c) => c.status === 'Open' && c.expiry > now();
+const startOf = (c) => c.entryPrice ?? c.startPreview ?? null;
 
 function errText(e) {
   if (e instanceof BaseError) {
-    const revert = e.walk((x) => x instanceof ContractFunctionRevertedError)
-    const name = revert?.data?.errorName
+    const revert = e.walk((x) => x instanceof ContractFunctionRevertedError);
+    const name = revert?.data?.errorName;
     const friendly = {
-      CallRunning: "You already have a running call on this token. One at a time per token.",
-      Expired: "This call has ended; it can no longer be unlocked.",
-      AlreadyBought: "You already unlocked this call.",
-      OwnCall: "This is your own call.",
-      NameTaken: "Someone already uses that name.",
-      BadName: "Names are 3 to 32 characters: letters, digits, _ - . or non-English characters, no spaces.",
-      WrongAmount: "The amount sent does not match the price. Reload the page and try again.",
-      NoToken: "Pick a token first."
-    }[name]
-    if (friendly) return friendly
-    if (name) return `The contract refused: ${name}`
-    if (/insufficient funds/i.test(e.message)) return "Not enough BNB in this wallet for the amount plus the network fee."
-    if (/User rejected|denied/i.test(e.message)) return "You cancelled it in your wallet."
-    return e.shortMessage || e.message
+      CallRunning: 'You already have a running call on this token. One at a time per token.',
+      Expired: 'This call has ended; it can no longer be unlocked.',
+      AlreadyBought: 'You already unlocked this call.',
+      OwnCall: 'This is your own call.',
+      NameTaken: 'Someone already uses that name.',
+      BadName: 'Names are 3 to 32 characters: letters, digits, _ - . or non-English characters, no spaces.',
+      WrongAmount: 'The amount sent does not match the price. Reload the page and try again.',
+      NoToken: 'Pick a token first.',
+    }[name];
+    if (friendly) return friendly;
+    if (name) return `The contract refused: ${name}`;
+    if (/insufficient funds/i.test(e.message))
+      return 'Not enough BNB in this wallet for the amount plus the network fee.';
+    if (/User rejected|denied/i.test(e.message)) return 'You cancelled it in your wallet.';
+    return e.shortMessage || e.message;
   }
-  return String(e?.message || e).split("\n")[0]
+  return String(e?.message || e).split('\n')[0];
 }
 
 // Target price: exact once the start price exists; before that, estimated from the latest relayed price.
 function targetOf(c, up, moveBps) {
-  const start = startOf(c)
-  const base = start ?? c.priceNow
-  return base ? { price: base * (1 + ((up ? 1 : -1) * moveBps) / 10000), estimated: start == null, base } : null
+  const start = startOf(c);
+  const base = start ?? c.priceNow;
+  return base ? { price: base * (1 + ((up ? 1 : -1) * moveBps) / 10000), estimated: start == null, base } : null;
 }
 
 // ---------------------------------------------------------------- api
 
 async function api(path, params = {}) {
-  const u = new URL(path, location.origin)
-  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null && v !== "") u.searchParams.set(k, v)
-  const r = await fetch(u)
-  const d = await r.json()
-  if (!r.ok) throw new Error(d.error || r.status)
-  S.market = d.market
-  S.priceBook = d.priceBook
-  return d
+  const u = new URL(path, location.origin);
+  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null && v !== '') u.searchParams.set(k, v);
+  const r = await fetch(u);
+  const d = await r.json();
+  if (!r.ok) throw new Error(d.error || r.status);
+  S.market = d.market;
+  S.priceBook = d.priceBook;
+  return d;
 }
 
-const viewer = () => (S.account ? S.account.toLowerCase() : undefined)
+const viewer = () => (S.account ? S.account.toLowerCase() : undefined);
 
 // Calls read in this tab survive a reload, so a buyer can switch to another wallet to trade (the page reloads on an
 // account change) without the call disappearing. Kept in sessionStorage: this tab only, gone when it is closed.
-const READ_KEY = "sealedcalls:read"
+const READ_KEY = 'sealedcalls:read';
 function restoreRead() {
   try {
-    const saved = JSON.parse(sessionStorage.getItem(READ_KEY) || "null")
-    if (saved && same(saved.market, S.market)) for (const [id, r] of Object.entries(saved.calls)) S.decrypted.set(Number(id), r)
+    const saved = JSON.parse(sessionStorage.getItem(READ_KEY) || 'null');
+    if (saved && same(saved.market, S.market))
+      for (const [id, r] of Object.entries(saved.calls)) S.decrypted.set(Number(id), r);
   } catch {}
 }
 function rememberRead() {
   try {
-    sessionStorage.setItem(READ_KEY, JSON.stringify({ market: S.market, calls: Object.fromEntries(S.decrypted) }))
+    sessionStorage.setItem(READ_KEY, JSON.stringify({ market: S.market, calls: Object.fromEntries(S.decrypted) }));
   } catch {}
 }
 
 async function loadSummary() {
-  S.summary = await api("/api/summary")
-  if (!S.decrypted.size) restoreRead()
-  renderKpis()
-  renderTokenFilter()
-  renderPost()
-  renderLinks()
+  S.summary = await api('/api/summary');
+  if (!S.decrypted.size) restoreRead();
+  renderKpis();
+  renderTokenFilter();
+  renderPost();
+  renderLinks();
 }
 
 async function loadCalls({ more = false, keep = false } = {}) {
-  const v = S.calls
-  if (v.status === "mine" && !S.account) {
-    v.items = []
-    v.total = 0
-    return renderCalls()
+  const v = S.calls;
+  if (v.status === 'mine' && !S.account) {
+    v.items = [];
+    v.total = 0;
+    return renderCalls();
   }
-  const offset = more ? v.items.length : 0
-  const limit = keep ? Math.max(PAGE, v.items.length) : PAGE
-  const d = await api("/api/calls", {
-    status: v.status === "mine" ? "all" : v.status,
-    token: v.token === "all" ? undefined : v.token,
+  const offset = more ? v.items.length : 0;
+  const limit = keep ? Math.max(PAGE, v.items.length) : PAGE;
+  const d = await api('/api/calls', {
+    status: v.status === 'mine' ? 'all' : v.status,
+    token: v.token === 'all' ? undefined : v.token,
     sort: v.sort,
     q: v.q,
-    mine: v.status === "mine" ? viewer() : undefined,
+    mine: v.status === 'mine' ? viewer() : undefined,
     viewer: viewer(),
     offset,
-    limit
-  })
-  v.items = more ? [...v.items, ...d.items] : d.items
-  v.total = d.total
-  renderCalls()
+    limit,
+  });
+  v.items = more ? [...v.items, ...d.items] : d.items;
+  v.total = d.total;
+  renderCalls();
 }
 
 async function loadCallers({ more = false, keep = false } = {}) {
-  const v = S.callers
-  const offset = more ? v.items.length : 0
-  const limit = keep ? Math.max(30, v.items.length) : 30
-  const d = await api("/api/callers", { min: v.min, sort: v.sort, q: v.q, offset, limit })
-  v.items = more ? [...v.items, ...d.items] : d.items
-  v.total = d.total
-  renderCallers()
+  const v = S.callers;
+  const offset = more ? v.items.length : 0;
+  const limit = keep ? Math.max(30, v.items.length) : 30;
+  const d = await api('/api/callers', { min: v.min, sort: v.sort, q: v.q, offset, limit });
+  v.items = more ? [...v.items, ...d.items] : d.items;
+  v.total = d.total;
+  renderCallers();
 }
 
 async function loadProfile({ more = false, keep = false } = {}) {
-  const v = S.profile
-  if (!v.address) return
-  const offset = more ? v.items.length : 0
-  const limit = keep ? Math.max(PAGE, v.items.length) : PAGE
+  const v = S.profile;
+  if (!v.address) return;
+  const offset = more ? v.items.length : 0;
+  const limit = keep ? Math.max(PAGE, v.items.length) : PAGE;
   const [info, calls, streak] = await Promise.all([
     api(`/api/caller/${v.address}`),
-    api("/api/calls", { caller: v.address, status: v.status, sort: v.status === "open" ? "ending" : "recent", viewer: viewer(), offset, limit }),
-    api("/api/calls", { caller: v.address, status: "ended", sort: "recent", limit: 40 })
-  ])
-  v.info = info.caller
-  v.items = more ? [...v.items, ...calls.items] : calls.items
-  v.total = calls.total
-  v.streak = streak.items.filter((c) => c.status !== "Open" && c.status !== "Settling").reverse()
-  renderProfile()
+    api('/api/calls', {
+      caller: v.address,
+      status: v.status,
+      sort: v.status === 'open' ? 'ending' : 'recent',
+      viewer: viewer(),
+      offset,
+      limit,
+    }),
+    api('/api/calls', { caller: v.address, status: 'ended', sort: 'recent', limit: 40 }),
+  ]);
+  v.info = info.caller;
+  v.items = more ? [...v.items, ...calls.items] : calls.items;
+  v.total = calls.total;
+  v.streak = streak.items.filter((c) => c.status !== 'Open' && c.status !== 'Settling').reverse();
+  renderProfile();
 }
 
 async function refreshWallet() {
-  if (!S.account || !S.market) return
+  if (!S.account || !S.market) return;
   const [res, balance] = await Promise.all([
     publicClient.multicall({
       contracts: [
-        { address: S.market, abi, functionName: "nameOf", args: [S.account] },
-        { address: S.market, abi, functionName: "owed", args: [S.account] }
+        { address: S.market, abi, functionName: 'nameOf', args: [S.account] },
+        { address: S.market, abi, functionName: 'owed', args: [S.account] },
       ],
-      allowFailure: true
+      allowFailure: true,
     }),
-    publicClient.getBalance({ address: S.account })
-  ])
-  if (res[0].status === "success") S.myName = res[0].result
-  if (res[1].status === "success") S.owed = res[1].result
-  S.balance = balance
-  renderWallet()
+    publicClient.getBalance({ address: S.account }),
+  ]);
+  if (res[0].status === 'success') S.myName = res[0].result;
+  if (res[1].status === 'success') S.owed = res[1].result;
+  S.balance = balance;
+  renderWallet();
 }
 
 async function refreshVisible() {
-  const tab = currentTab()
-  await loadSummary().catch(() => {})
-  if (tab === "calls") await loadCalls({ keep: true }).catch(() => {})
-  if (tab === "callers") await loadCallers({ keep: true }).catch(() => {})
-  if (tab === "caller") await loadProfile({ keep: true }).catch(() => {})
-  if (tab === "call") await loadSingle().catch(() => {})
+  const tab = currentTab();
+  await loadSummary().catch(() => {});
+  if (tab === 'calls') await loadCalls({ keep: true }).catch(() => {});
+  if (tab === 'callers') await loadCallers({ keep: true }).catch(() => {});
+  if (tab === 'caller') await loadProfile({ keep: true }).catch(() => {});
+  if (tab === 'call') await loadSingle().catch(() => {});
 }
 
 // ---------------------------------------------------------------- modal
 
 function modal(title, html) {
-  $("modalTitle").textContent = title
-  $("modalBody").innerHTML = html
-  $("modal").hidden = false
-  const close = () => ($("modal").hidden = true)
-  $("modalX").onclick = close
-  $("modal").onclick = (e) => e.target === $("modal") && close()
-  return close
+  $('modalTitle').textContent = title;
+  $('modalBody').innerHTML = html;
+  $('modal').hidden = false;
+  const close = () => ($('modal').hidden = true);
+  $('modalX').onclick = close;
+  $('modal').onclick = (e) => e.target === $('modal') && close();
+  return close;
 }
 
 function progress(title, steps) {
-  modal(title, `<ul class="progress">${steps.map((s, i) => `<li id="ps${i}"><i></i><div>${esc(s)}<small></small></div></li>`).join("")}</ul><div class="msg" id="psMsg"></div><div id="psAfter"></div>`)
-  let cur = -1
+  modal(
+    title,
+    `<ul class="progress">${steps.map((s, i) => `<li id="ps${i}"><i></i><div>${esc(s)}<small></small></div></li>`).join('')}</ul><div class="msg" id="psMsg"></div><div id="psAfter"></div>`,
+  );
+  let cur = -1;
   const set = (i, cls, note) => {
-    const li = $(`ps${i}`)
-    if (!li) return
-    li.className = cls
-    if (note !== undefined) li.querySelector("small").textContent = note
-  }
+    const li = $(`ps${i}`);
+    if (!li) return;
+    li.className = cls;
+    if (note !== undefined) li.querySelector('small').textContent = note;
+  };
   return {
     step(i, note) {
-      if (cur >= 0 && cur !== i) set(cur, "done")
-      cur = i
-      set(i, "active", note)
+      if (cur >= 0 && cur !== i) set(cur, 'done');
+      cur = i;
+      set(i, 'active', note);
     },
     note(text) {
-      if (cur >= 0) set(cur, "active", text)
+      if (cur >= 0) set(cur, 'active', text);
     },
     done(html) {
-      if (cur >= 0) set(cur, "done")
-      $("psAfter").innerHTML = html || ""
+      if (cur >= 0) set(cur, 'done');
+      $('psAfter').innerHTML = html || '';
     },
     fail(e) {
-      if (cur >= 0) set(cur, "fail")
-      $("psMsg").className = "msg bad"
-      $("psMsg").textContent = errText(e)
-    }
-  }
+      if (cur >= 0) set(cur, 'fail');
+      $('psMsg').className = 'msg bad';
+      $('psMsg').textContent = errText(e);
+    },
+  };
 }
 
 // ---------------------------------------------------------------- render: shared
 
 function renderLinks() {
-  if (!S.market) return
-  const links = [`<a href="${EXPLORER}/address/${S.market}">Contract on BscScan</a>`, `<a href="${SOURCIFY}${S.market}">Verified source</a>`]
-  if (REPO) links.push(`<a href="${REPO}">Code</a>`)
-  $("footLinks").innerHTML = links.join(" · ")
-  $("howLinks").innerHTML = links.join(" · ")
+  if (!S.market) return;
+  const links = [
+    `<a href="${EXPLORER}/address/${S.market}">Contract on BscScan</a>`,
+    `<a href="${SOURCIFY}${S.market}">Verified source</a>`,
+  ];
+  if (REPO) links.push(`<a href="${REPO}">Code</a>`);
+  $('footLinks').innerHTML = links.join(' · ');
+  $('howLinks').innerHTML = links.join(' · ');
 }
 
 function renderWallet() {
-  const b = $("walletBtn")
+  const b = $('walletBtn');
   if (!S.account) {
-    b.className = "wallet-btn disconnected"
-    b.innerHTML = "Connect wallet"
-    return
+    b.className = 'wallet-btn disconnected';
+    b.innerHTML = 'Connect wallet';
+    return;
   }
-  b.className = "wallet-btn"
-  const bal = S.balance == null ? "" : `<small>${Number(formatEther(S.balance)).toFixed(3)} tBNB</small>`
-  b.innerHTML = `${avatar(S.account, S.myName, "sm")}<span>${esc(S.myName || short(S.account))}</span>${bal}`
+  b.className = 'wallet-btn';
+  const bal = S.balance == null ? '' : `<small>${Number(formatEther(S.balance)).toFixed(3)} tBNB</small>`;
+  b.innerHTML = `${avatar(S.account, S.myName, 'sm')}<span>${esc(S.myName || short(S.account))}</span>${bal}`;
 }
 
 function renderKpis() {
-  const t = S.summary.totals
-  $("kpis").innerHTML = [
-    [t.open, "open calls"],
-    [t.tokens, "Four.meme tokens"],
-    [`${t.right} / ${t.wrong}`, "settled right / wrong"],
-    [bnb(t.refunded), "refunded to buyers"]
+  const t = S.summary.totals;
+  $('kpis').innerHTML = [
+    [t.open, 'open calls'],
+    [t.tokens, 'Four.meme tokens'],
+    [`${t.right} / ${t.wrong}`, 'settled right / wrong'],
+    [bnb(t.refunded), 'refunded to buyers'],
   ]
     .map(([v, l]) => `<div class="kpi"><b>${esc(v)}</b><span>${l}</span></div>`)
-    .join("")
+    .join('');
 }
 
 // A record splits into two questions a buyer can judge: did the token move as far as the target (either way), and when
 // it did, did the caller pick the right direction (a coin would pick it half the time). A right call needs both.
-const MIN_RANKED = 3
-const pct0 = (x) => `${Math.round(x * 100)}%`
-const rightRate = (r) => pct0(r.right / r.settled)
+const MIN_RANKED = 3;
+const pct0 = (x) => `${Math.round(x * 100)}%`;
+const rightRate = (r) => pct0(r.right / r.settled);
 
 function recordHtml(r) {
-  if (!r || !r.settled) return `<div class="record"><b>New</b>no settled calls</div>`
-  return `<div class="record"><b><span class="r">${r.right}</span> – <span class="w">${r.wrong}</span></b>${rightRate(r)} right${r.rank ? ` · #${r.rank}` : ""}</div>`
+  if (!r || !r.settled) return `<div class="record"><b>New</b>no settled calls</div>`;
+  return `<div class="record"><b><span class="r">${r.right}</span> – <span class="w">${r.wrong}</span></b>${rightRate(r)} right${r.rank ? ` · #${r.rank}` : ''}</div>`;
 }
 
 function tokenLine(c) {
-  const link = c.token ? `<a class="token-link" href="${fourMemeTokenUrl(c.token)}" target="_blank" rel="noopener" title="${esc(c.tokenName)} on four.meme">${esc(c.asset)}</a>` : esc(c.asset)
-  return `<span class="asset">${link}</span><span class="quote">/ ${esc(c.quoteSymbol)}</span>${c.source === "openfour" ? `<span class="tag" title="Launched through OpenFour, Four.meme's launch contracts">OpenFour</span>` : ""}${c.graduated ? `<span class="tag">${c.source === "openfour" ? "left its curve" : "on PancakeSwap"}</span>` : ""}`
+  const link = c.token
+    ? `<a class="token-link" href="${fourMemeTokenUrl(c.token)}" target="_blank" rel="noopener" title="${esc(c.tokenName)} on four.meme">${esc(c.asset)}</a>`
+    : esc(c.asset);
+  return `<span class="asset">${link}</span><span class="quote">/ ${esc(c.quoteSymbol)}</span>${c.source === 'openfour' ? `<span class="tag" title="Launched through OpenFour, Four.meme's launch contracts">OpenFour</span>` : ''}${c.graduated ? `<span class="tag">${c.source === 'openfour' ? 'left its curve' : 'on PancakeSwap'}</span>` : ''}`;
 }
 
 // The call's content: decrypted by this wallet, published after settlement, or still sealed.
 function contentHtml(c) {
-  const pub = c.revealed
-  const r = pub || S.decrypted.get(c.id)
-  const live = isLive(c)
-  if (!r) return `<div class="sealed" aria-label="Direction and target are encrypted"><div><span>Direction</span><b aria-hidden="true">•••</b></div><div><span>Target</span><b aria-hidden="true">••••••</b></div><div class="lock"><em>🔒 sealed${live ? "" : " until settled"}</em></div></div>`
-  const t = targetOf(c, r.up, r.moveBps)
-  const sign = r.up ? "≥" : "≤"
-  if (pub && (c.status === "Right" || c.status === "Wrong" || c.status === "Void")) {
-    const start = startOf(c)
-    let verdict = ""
+  const pub = c.revealed;
+  const r = pub || S.decrypted.get(c.id);
+  const live = isLive(c);
+  if (!r)
+    return `<div class="sealed" aria-label="Direction and target are encrypted"><div><span>Direction</span><b aria-hidden="true">•••</b></div><div><span>Target</span><b aria-hidden="true">••••••</b></div><div class="lock"><em>🔒 sealed${live ? '' : ' until settled'}</em></div></div>`;
+  const t = targetOf(c, r.up, r.moveBps);
+  const sign = r.up ? '≥' : '≤';
+  if (pub && (c.status === 'Right' || c.status === 'Wrong' || c.status === 'Void')) {
+    const start = startOf(c);
+    let verdict = '';
     if (t && !t.estimated && c.exitPrice) {
-      const move = ((c.exitPrice - start) / start) * 100
-      verdict = `It ended at ${priceText(c.exitPrice, c.quoteSymbol)} (${move >= 0 ? "+" : ""}${move.toFixed(2)}%).`
+      const move = ((c.exitPrice - start) / start) * 100;
+      verdict = `It ended at ${priceText(c.exitPrice, c.quoteSymbol)} (${move >= 0 ? '+' : ''}${move.toFixed(2)}%).`;
     }
-    const flip = c.coinFlip == null ? "" : c.coinFlip > 0 ? " The token moved past the target, so the direction decided it." : " The token did not move as far as the target either way."
-    return `<div class="called ${r.up ? "up" : "down"}">
-      <div class="dir">CALLED ${r.up ? "▲ UP" : "▼ DOWN"} AT LEAST ${pctMove(r.moveBps)}</div>
-      <b>${t && !t.estimated ? `${sign} ${priceText(t.price, c.quoteSymbol)}` : "—"}</b>
-      <p>${start ? `From the start price ${priceText(start, c.quoteSymbol)}. ` : ""}${verdict}${flip} Published when the call settled.</p>
-    </div>`
+    const flip =
+      c.coinFlip == null
+        ? ''
+        : c.coinFlip > 0
+          ? ' The token moved past the target, so the direction decided it.'
+          : ' The token did not move as far as the target either way.';
+    return `<div class="called ${r.up ? 'up' : 'down'}">
+      <div class="dir">CALLED ${r.up ? '▲ UP' : '▼ DOWN'} AT LEAST ${pctMove(r.moveBps)}</div>
+      <b>${t && !t.estimated ? `${sign} ${priceText(t.price, c.quoteSymbol)}` : '—'}</b>
+      <p>${start ? `From the start price ${priceText(start, c.quoteSymbol)}. ` : ''}${verdict}${flip} Published when the call settled.</p>
+    </div>`;
   }
   const startNote = !t
-    ? "The start price is the first relayed price after posting."
+    ? 'The start price is the first relayed price after posting.'
     : t.estimated
       ? `Estimated from the latest price (${priceText(t.base, c.quoteSymbol)}); the exact target is fixed by the first relayed price after posting.`
-      : `Measured from the start price ${priceText(t.base, c.quoteSymbol)}.`
-  return `<div class="open-call ${r.up ? "up" : "down"}">
-    <div class="dir">${r.up ? "▲ UP" : "▼ DOWN"} AT LEAST ${pctMove(r.moveBps)}</div>
-    <div class="target">${t ? `${t.estimated ? "≈ " : ""}${sign} ${priceText(t.price, c.quoteSymbol)}` : "target set at the start price"}</div>
-    <p>Right if ${esc(c.asset)} is ${r.up ? "at or above" : "at or below"} the target at the end, ${when(c.expiry)}. ${startNote}</p>
-  </div>`
+      : `Measured from the start price ${priceText(t.base, c.quoteSymbol)}.`;
+  return `<div class="open-call ${r.up ? 'up' : 'down'}">
+    <div class="dir">${r.up ? '▲ UP' : '▼ DOWN'} AT LEAST ${pctMove(r.moveBps)}</div>
+    <div class="target">${t ? `${t.estimated ? '≈ ' : ''}${sign} ${priceText(t.price, c.quoteSymbol)}` : 'target set at the start price'}</div>
+    <p>Right if ${esc(c.asset)} is ${r.up ? 'at or above' : 'at or below'} the target at the end, ${when(c.expiry)}. ${startNote}</p>
+  </div>`;
 }
 
 function callCard(c, { hideCaller = false } = {}) {
-  const mine = same(c.caller, S.account)
-  const paid = c.paid || S.bought.has(c.id)
-  const live = isLive(c)
-  const done = Math.min(1, Math.max(0, (now() - c.postedAt) / (c.expiry - c.postedAt)))
-  const decrypted = S.decrypted.has(c.id)
+  const mine = same(c.caller, S.account);
+  const paid = c.paid || S.bought.has(c.id);
+  const live = isLive(c);
+  const done = Math.min(1, Math.max(0, (now() - c.postedAt) / (c.expiry - c.postedAt)));
+  const decrypted = S.decrypted.has(c.id);
 
-  let pill
-  if (live) pill = `<span class="pill open">${span(c.expiry - now())} left</span>`
-  else if (c.status === "Open" || c.status === "Settling") pill = `<span class="pill">Checking result</span>`
-  else pill = `<span class="pill ${c.status.toLowerCase()}">${{ Right: "Right", Wrong: "Wrong", Void: "Void" }[c.status]}</span>`
+  let pill;
+  if (live) pill = `<span class="pill open">${span(c.expiry - now())} left</span>`;
+  else if (c.status === 'Open' || c.status === 'Settling') pill = `<span class="pill">Checking result</span>`;
+  else
+    pill = `<span class="pill ${c.status.toLowerCase()}">${{ Right: 'Right', Wrong: 'Wrong', Void: 'Void' }[c.status]}</span>`;
 
-  const start = startOf(c)
-  let path = ""
+  const start = startOf(c);
+  let path = '';
   if (live && start) {
-    const move = c.priceNow ? ((c.priceNow - start) / start) * 100 : null
-    path = `<div class="range two"><div>Start<b>${fmtP(start)}</b></div><div>Now<b>${fmtP(c.priceNow)}${move == null ? "" : ` <small>${move >= 0 ? "+" : ""}${move.toFixed(1)}%</small>`}</b></div></div>`
+    const move = c.priceNow ? ((c.priceNow - start) / start) * 100 : null;
+    path = `<div class="range two"><div>Start<b>${fmtP(start)}</b></div><div>Now<b>${fmtP(c.priceNow)}${move == null ? '' : ` <small>${move >= 0 ? '+' : ''}${move.toFixed(1)}%</small>`}</b></div></div>`;
   } else if (!live && start && c.exitPrice) {
-    path = `<div class="range two"><div>Start<b>${fmtP(start)}</b></div><div>End<b>${fmtP(c.exitPrice)}</b></div></div>`
+    path = `<div class="range two"><div>Start<b>${fmtP(start)}</b></div><div>End<b>${fmtP(c.exitPrice)}</b></div></div>`;
   }
-  let outcome = ""
-  if (c.status === "Right") outcome = `<div class="result right">✓ At the target when it ended<small>The caller earned ${bnb(c.price * c.buyers * 0.9)} and got the bond back.</small></div>`
-  if (c.status === "Wrong") outcome = `<div class="result wrong">✗ Not at the target when it ended<small>${c.buyers ? `${c.buyers} buyer${c.buyers === 1 ? "" : "s"} refunded, ${bnb(c.bond)} bond burned.` : "Nobody had bought it, so the bond went back to the caller. It still counts as wrong."}${paid ? ` You got your ${bnb(c.price)} back${c.refundSent ? "" : " (sending)"}.` : ""}</small></div>`
-  if (c.status === "Void") outcome = `<div class="result void">No price in time: everyone refunded<small>This call does not count.</small></div>`
-  if (!live && (c.status === "Open" || c.status === "Settling")) outcome = `<div class="result wait">Ended. Result in a few minutes<small>Waiting for the first price after the end, then the result and the call are published.</small></div>`
+  let outcome = '';
+  if (c.status === 'Right')
+    outcome = `<div class="result right">✓ At the target when it ended<small>The caller earned ${bnb(c.price * c.buyers * 0.9)} and got the bond back.</small></div>`;
+  if (c.status === 'Wrong')
+    outcome = `<div class="result wrong">✗ Not at the target when it ended<small>${c.buyers ? `${c.buyers} buyer${c.buyers === 1 ? '' : 's'} refunded, ${bnb(c.bond)} bond burned.` : 'Nobody had bought it, so the bond went back to the caller. It still counts as wrong.'}${paid ? ` You got your ${bnb(c.price)} back${c.refundSent ? '' : ' (sending)'}.` : ''}</small></div>`;
+  if (c.status === 'Void')
+    outcome = `<div class="result void">No price in time: everyone refunded<small>This call does not count.</small></div>`;
+  if (!live && (c.status === 'Open' || c.status === 'Settling'))
+    outcome = `<div class="result wait">Ended. Result in a few minutes<small>Waiting for the first price after the end, then the result and the call are published.</small></div>`;
 
-  let foot
+  let foot;
   if (live && !mine && !paid && !decrypted) {
     foot = `<button class="primary unlock" data-unlock="${c.id}"><span>Unlock this call</span><span>${bnb(c.price)}</span></button>
-      <p>Full refund if it is not at its target when it ends · ${c.buyers} unlocked · caller's bond ${bnb(c.bond)}</p>`
+      <p>Full refund if it is not at its target when it ends · ${c.buyers} unlocked · caller's bond ${bnb(c.bond)}</p>`;
   } else if ((mine || paid) && live && !decrypted) {
-    foot = `<div class="row"><button class="ghost" data-reveal="${c.id}">${mine ? "Show my call" : "Show the call"}</button></div><p>${mine ? "Your call" : `You paid ${bnb(c.price)}`} · ${c.buyers} unlocked</p>`
+    foot = `<div class="row"><button class="ghost" data-reveal="${c.id}">${mine ? 'Show my call' : 'Show the call'}</button></div><p>${mine ? 'Your call' : `You paid ${bnb(c.price)}`} · ${c.buyers} unlocked</p>`;
   } else if (live && decrypted) {
     // Also for a wallet that did not pay, when the call was read in this tab: the buyer switched wallets to trade.
-    foot = `<div class="row"><button class="ghost" data-trade="${c.id}">Trade it on Four.meme</button></div><p>${mine ? `Your call · ${c.buyers} unlocked` : paid ? `You paid ${bnb(c.price)} · refunded if it misses` : "Read in this tab with another wallet · trade from this one"}</p>`
+    foot = `<div class="row"><button class="ghost" data-trade="${c.id}">Trade it on Four.meme</button></div><p>${mine ? `Your call · ${c.buyers} unlocked` : paid ? `You paid ${bnb(c.price)} · refunded if it misses` : 'Read in this tab with another wallet · trade from this one'}</p>`;
   } else {
-    foot = `<p>${c.buyers} unlocked · price ${bnb(c.price)}</p>`
+    foot = `<p>${c.buyers} unlocked · price ${bnb(c.price)}</p>`;
   }
-  foot += `<button type="button" class="share-btn" data-share="${c.id}">Share ↗</button>`
+  foot += `<button type="button" class="share-btn" data-share="${c.id}">Share ↗</button>`;
 
   const who = hideCaller
-    ? ""
-    : `<div class="who"><a class="who-link" href="#caller/${c.caller}" title="See this caller's record">${avatar(c.caller, c.callerName)}<span class="who-text"><b>${esc(c.callerName || short(c.caller))}</b><span>${short(c.caller)}${mine ? " · you" : ""}</span></span></a>${recordHtml(c.callerRecord)}</div>`
+    ? ''
+    : `<div class="who"><a class="who-link" href="#caller/${c.caller}" title="See this caller's record">${avatar(c.caller, c.callerName)}<span class="who-text"><b>${esc(c.callerName || short(c.caller))}</b><span>${short(c.caller)}${mine ? ' · you' : ''}</span></span></a>${recordHtml(c.callerRecord)}</div>`;
   return `<article class="call">
     ${who}
     <div class="asset-line">${tokenLine(c)}${pill}</div>
     <div class="asset-now">${live ? `now ${priceText(c.priceNow, c.quoteSymbol)}` : `ended ${when(c.expiry)}`}</div>
-    ${live ? `<div class="timebar" title="${Math.round(done * 100)}% of the call's time has passed"><i style="width:${(done * 100).toFixed(1)}%"></i></div>` : ""}
+    ${live ? `<div class="timebar" title="${Math.round(done * 100)}% of the call's time has passed"><i style="width:${(done * 100).toFixed(1)}%"></i></div>` : ''}
     ${contentHtml(c)}
     ${path}
     ${outcome}
     <div class="call-foot">${foot}</div>
-  </article>`
+  </article>`;
 }
 
 function wireCards(root) {
-  for (const b of root.querySelectorAll("[data-unlock]")) b.onclick = () => unlock(Number(b.dataset.unlock))
-  for (const b of root.querySelectorAll("[data-reveal]")) b.onclick = () => reveal(Number(b.dataset.reveal))
-  for (const b of root.querySelectorAll("[data-trade]")) b.onclick = () => tradeModal(findCall(Number(b.dataset.trade)))
-  for (const b of root.querySelectorAll("[data-share]")) b.onclick = () => shareCall(findCall(Number(b.dataset.share)))
+  for (const b of root.querySelectorAll('[data-unlock]')) b.onclick = () => unlock(Number(b.dataset.unlock));
+  for (const b of root.querySelectorAll('[data-reveal]')) b.onclick = () => reveal(Number(b.dataset.reveal));
+  for (const b of root.querySelectorAll('[data-trade]'))
+    b.onclick = () => tradeModal(findCall(Number(b.dataset.trade)));
+  for (const b of root.querySelectorAll('[data-share]')) b.onclick = () => shareCall(findCall(Number(b.dataset.share)));
 }
 
-const findCall = (id) => [...S.calls.items, ...S.profile.items, ...(S.single.call ? [S.single.call] : [])].find((c) => c.id === id)
+const findCall = (id) =>
+  [...S.calls.items, ...S.profile.items, ...(S.single.call ? [S.single.call] : [])].find((c) => c.id === id);
 
 // ---------------------------------------------------------------- sharing
 
-const shareUrl = (c) => `${location.origin}/c/${c.id}`
+const shareUrl = (c) => `${location.origin}/c/${c.id}`;
 
-const utc = (t) => new Date(t * 1000).toLocaleString("en-US", { timeZone: "UTC", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }) + " UTC"
+const utc = (t) =>
+  new Date(t * 1000).toLocaleString('en-US', {
+    timeZone: 'UTC',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }) + ' UTC';
 
 // What a shared link says. An open call never gives away its direction or target, even when its caller shares it.
 // Times are in UTC: the people reading it may be anywhere.
 function shareText(c) {
-  const name = c.callerName || short(c.caller)
-  const mine = same(c.caller, S.account)
-  if (c.status === "Open" && c.expiry > now()) {
+  const name = c.callerName || short(c.caller);
+  const mine = same(c.caller, S.account);
+  if (c.status === 'Open' && c.expiry > now()) {
     return mine
       ? `My sealed call on ${c.asset}: direction and target stay encrypted until it ends, ${utc(c.expiry)}. Unlock it for ${bnb(c.price)}; full refund if I'm wrong.`
-      : `${name}'s sealed call on ${c.asset}, ends ${utc(c.expiry)}. Unlock it for ${bnb(c.price)}; full refund if it misses.`
+      : `${name}'s sealed call on ${c.asset}, ends ${utc(c.expiry)}. Unlock it for ${bnb(c.price)}; full refund if it misses.`;
   }
-  if (c.status === "Void") return `${name}'s call on ${c.asset} was void: no price in time, everyone refunded.`
-  if (c.revealed && (c.status === "Right" || c.status === "Wrong")) {
-    const move = c.entryPrice && c.exitPrice ? ((c.exitPrice - c.entryPrice) / c.entryPrice) * 100 : null
-    return `${name} called ${c.asset} ${c.revealed.up ? "up" : "down"} at least ${pctMove(c.revealed.moveBps)}${move == null ? "" : `; it moved ${move >= 0 ? "+" : ""}${move.toFixed(1)}%`}. ${c.status === "Right" ? "Right" : "Wrong, buyers refunded"}, judged on-chain on the encrypted call.`
+  if (c.status === 'Void') return `${name}'s call on ${c.asset} was void: no price in time, everyone refunded.`;
+  if (c.revealed && (c.status === 'Right' || c.status === 'Wrong')) {
+    const move = c.entryPrice && c.exitPrice ? ((c.exitPrice - c.entryPrice) / c.entryPrice) * 100 : null;
+    return `${name} called ${c.asset} ${c.revealed.up ? 'up' : 'down'} at least ${pctMove(c.revealed.moveBps)}${move == null ? '' : `; it moved ${move >= 0 ? '+' : ''}${move.toFixed(1)}%`}. ${c.status === 'Right' ? 'Right' : 'Wrong, buyers refunded'}, judged on-chain on the encrypted call.`;
   }
-  return `${name}'s call on ${c.asset} has ended; the result is being published.`
+  return `${name}'s call on ${c.asset} has ended; the result is being published.`;
 }
 
 async function shareCall(c) {
-  if (!c) return
-  const url = shareUrl(c)
-  const text = shareText(c)
+  if (!c) return;
+  const url = shareUrl(c);
+  const text = shareText(c);
   // Phones: the system share sheet (Telegram, LINE, X, ...). Elsewhere, or if it is unavailable: links and copy.
-  if (navigator.share && matchMedia("(pointer: coarse)").matches) {
+  if (navigator.share && matchMedia('(pointer: coarse)').matches) {
     try {
-      return await navigator.share({ title: "Sealed Calls", text, url })
+      return await navigator.share({ title: 'Sealed Calls', text, url });
     } catch (e) {
-      if (e?.name === "AbortError") return
+      if (e?.name === 'AbortError') return;
     }
   }
-  const u = encodeURIComponent(url)
-  const t = encodeURIComponent(text)
-  modal("Share this call", `<div class="share-box">
+  const u = encodeURIComponent(url);
+  const t = encodeURIComponent(text);
+  modal(
+    'Share this call',
+    `<div class="share-box">
     <div class="share-link"><input id="shareUrl" value="${esc(url)}" readonly aria-label="Link to this call"><button class="primary" id="shareCopy">Copy link</button></div>
     <div class="share-to">
       <a class="ghost" href="https://x.com/intent/post?text=${t}&url=${u}" target="_blank" rel="noopener">Post on X</a>
@@ -453,300 +531,404 @@ async function shareCall(c) {
       <a class="ghost" href="https://social-plugins.line.me/lineit/share?url=${u}" target="_blank" rel="noopener">LINE</a>
     </div>
     <p class="msg">${esc(text)}</p>
-    <p class="msg">${c.status === "Open" ? "The preview below is what people see: the token, the caller's record, the price and the end time. The direction and target stay sealed." : "The preview below is what people see: the published call and the result."}</p>
+    <p class="msg">${c.status === 'Open' ? "The preview below is what people see: the token, the caller's record, the price and the end time. The direction and target stay sealed." : 'The preview below is what people see: the published call and the result.'}</p>
     <p class="msg" id="shareImgNote">Loading the preview…</p>
-    <img class="share-img" id="shareImg" src="/og/${c.id}.png?v=${encodeURIComponent(c.status)}" alt="Link preview: ${esc(c.asset)}, ${c.status === "Open" ? "direction and target sealed" : esc(c.status)}">
-  </div>`)
+    <img class="share-img" id="shareImg" src="/og/${c.id}.png?v=${encodeURIComponent(c.status)}" alt="Link preview: ${esc(c.asset)}, ${c.status === 'Open' ? 'direction and target sealed' : esc(c.status)}">
+  </div>`,
+  );
   // Right after posting, the server may need a few seconds to see the call.
-  let retries = 0
-  $("shareImg").onload = () => $("shareImgNote") && ($("shareImgNote").hidden = true)
-  $("shareImg").onerror = () => retries++ < 5 && setTimeout(() => $("shareImg") && ($("shareImg").src = `/og/${c.id}.png?v=${encodeURIComponent(c.status)}&r=${retries}`), 3000)
-  $("shareCopy").onclick = async () => {
+  let retries = 0;
+  $('shareImg').onload = () => $('shareImgNote') && ($('shareImgNote').hidden = true);
+  $('shareImg').onerror = () =>
+    retries++ < 5 &&
+    setTimeout(
+      () => $('shareImg') && ($('shareImg').src = `/og/${c.id}.png?v=${encodeURIComponent(c.status)}&r=${retries}`),
+      3000,
+    );
+  $('shareCopy').onclick = async () => {
     try {
-      await navigator.clipboard.writeText(url)
+      await navigator.clipboard.writeText(url);
     } catch {
-      $("shareUrl").select()
-      document.execCommand("copy")
+      $('shareUrl').select();
+      document.execCommand('copy');
     }
-    $("shareCopy").textContent = "Copied"
-  }
+    $('shareCopy').textContent = 'Copied';
+  };
 }
 
 async function loadSingle() {
-  const v = S.single
+  const v = S.single;
   for (let tries = 0; ; tries++) {
     try {
-      v.call = (await api(`/api/call/${v.id}`, { viewer: viewer() })).call
-      break
+      v.call = (await api(`/api/call/${v.id}`, { viewer: viewer() })).call;
+      break;
     } catch (e) {
       // A call posted seconds ago may not be indexed yet.
-      if (tries >= 5 || !/No call/.test(e.message)) throw e
-      $("callView").innerHTML = `<p class="empty">Looking for call #${v.id}…</p>`
-      await new Promise((r) => setTimeout(r, 4000))
+      if (tries >= 5 || !/No call/.test(e.message)) throw e;
+      $('callView').innerHTML = `<p class="empty">Looking for call #${v.id}…</p>`;
+      await new Promise((r) => setTimeout(r, 4000));
     }
   }
-  renderSingle()
+  renderSingle();
 }
 
 function renderSingle() {
-  const c = S.single.call
-  if (!c) return
-  const name = c.callerName || short(c.caller)
-  $("callView").innerHTML = `<div class="grid-one">${callCard(c)}</div>
+  const c = S.single.call;
+  if (!c) return;
+  const name = c.callerName || short(c.caller);
+  $('callView').innerHTML = `<div class="grid-one">${callCard(c)}</div>
     <div class="side">
       <button class="primary" id="singleShare">Share this call</button>
       <a class="ghost" href="#caller/${c.caller}">All calls by ${esc(name)}</a>
       <a class="ghost" href="#calls">More open calls</a>
       <section class="proof" id="proof" aria-live="polite"><h3>Check it yourself</h3><p class="msg">Reading the receipts from BNB Chain…</p></section>
-    </div>`
-  $("singleShare").onclick = () => shareCall(c)
-  wireCards($("callView"))
-  loadProof(c)
+    </div>`;
+  $('singleShare').onclick = () => shareCall(c);
+  wireCards($('callView'));
+  loadProof(c);
 }
 
 // ---------------------------------------------------------------- "check it yourself": access list and receipts
 
-const aclAbi = parseAbi(["function isAllowed(bytes32 handle, address account) view returns (bool)", "function isAllowedForDecryption(bytes32 handle) view returns (bool)"])
-const txLink = (tx, text = "tx") => `<a href="${EXPLORER}/tx/${tx}" target="_blank" rel="noopener">${text}</a>`
-const addrLink = (a) => `<a href="${EXPLORER}/address/${a}" target="_blank" rel="noopener">${short(a)}</a>`
+const aclAbi = parseAbi([
+  'function isAllowed(bytes32 handle, address account) view returns (bool)',
+  'function isAllowedForDecryption(bytes32 handle) view returns (bool)',
+]);
+const txLink = (tx, text = 'tx') => `<a href="${EXPLORER}/tx/${tx}" target="_blank" rel="noopener">${text}</a>`;
+const addrLink = (a) => `<a href="${EXPLORER}/address/${a}" target="_blank" rel="noopener">${short(a)}</a>`;
 
 async function loadProof(c) {
-  let d
+  let d;
   try {
-    d = (await api(`/api/call/${c.id}/proof`)).proof
+    d = (await api(`/api/call/${c.id}/proof`)).proof;
   } catch (e) {
-    if ($("proof")) $("proof").innerHTML = `<h3>Check it yourself</h3><p class="msg bad">${esc(e.message)}</p>`
-    return
+    if ($('proof')) $('proof').innerHTML = `<h3>Check it yourself</h3><p class="msg bad">${esc(e.message)}</p>`;
+    return;
   }
-  if (!$("proof") || S.single.call?.id !== c.id) return
-  const roleText = { caller: "caller", buyer: "paid to read it", contract: "the Sealed Calls contract", other: "added by someone who could read it" }
+  if (!$('proof') || S.single.call?.id !== c.id) return;
+  const roleText = {
+    caller: 'caller',
+    buyer: 'paid to read it',
+    contract: 'the Sealed Calls contract',
+    other: 'added by someone who could read it',
+  };
   const access = d.access
-    .map((a) => `<li>${addrLink(a.account)} <span class="role">${roleText[a.role]}${a.role === "other" ? ` (${addrLink(a.grantedBy)})` : ""}</span> ${txLink(a.tx, "grant")}</li>`)
-    .join("")
-  const delegations = d.delegations.map((x) => `<li>${addrLink(x.delegate)} <span class="role">decryption delegated by ${addrLink(x.delegator)} until ${when(x.until)}</span> ${txLink(x.tx)}</li>`).join("")
+    .map(
+      (a) =>
+        `<li>${addrLink(a.account)} <span class="role">${roleText[a.role]}${a.role === 'other' ? ` (${addrLink(a.grantedBy)})` : ''}</span> ${txLink(a.tx, 'grant')}</li>`,
+    )
+    .join('');
+  const delegations = d.delegations
+    .map(
+      (x) =>
+        `<li>${addrLink(x.delegate)} <span class="role">decryption delegated by ${addrLink(x.delegator)} until ${when(x.until)}</span> ${txLink(x.tx)}</li>`,
+    )
+    .join('');
   const status = d.public
-    ? `<p><b>Public now.</b> Since ${txLink(d.public.tx, "this transaction")} anyone can decrypt it through Zama's public decryption, and the contract has stored it in the clear.</p>`
-    : `<p><b>Not public.</b> Only the addresses below are on Zama's access list for its two ciphertexts. Anyone on the list can add others (as a buyer can pass on a screenshot); such additions show up here too.</p>`
-  const kinds = { posted: "Posted, encrypted", "start price": "Start price relayed", "end price": "End price relayed", bought: "Unlocked by", settled: "Judged on the encrypted call", resolved: "Result and call published", refunded: "Refunded to" }
+    ? `<p><b>Public now.</b> Since ${txLink(d.public.tx, 'this transaction')} anyone can decrypt it through Zama's public decryption, and the contract has stored it in the clear.</p>`
+    : `<p><b>Not public.</b> Only the addresses below are on Zama's access list for its two ciphertexts. Anyone on the list can add others (as a buyer can pass on a screenshot); such additions show up here too.</p>`;
+  const kinds = {
+    posted: 'Posted, encrypted',
+    'start price': 'Start price relayed',
+    'end price': 'End price relayed',
+    bought: 'Unlocked by',
+    settled: 'Judged on the encrypted call',
+    resolved: 'Result and call published',
+    refunded: 'Refunded to',
+  };
   const timeline = d.timeline
     .map((t) => {
-      let what = kinds[t.kind] || t.kind
-      if (t.kind === "bought" || t.kind === "refunded") what += ` ${addrLink(t.account)}${t.amount ? ` (${bnb(t.amount)})` : ""}`
-      if (t.kind === "resolved") what = t.status === "Void" ? "Voided: everyone refunded" : `Result published: ${t.status.toUpperCase()}`
-      if (t.price != null) what += ` ${priceText(t.price, c.quoteSymbol)} (mainnet block <a href="${MAINNET_EXPLORER}/block/${t.sourceBlock}" target="_blank" rel="noopener">${t.sourceBlock}</a>)`
-      return `<li>${what} · ${txLink(t.tx)}</li>`
+      let what = kinds[t.kind] || t.kind;
+      if (t.kind === 'bought' || t.kind === 'refunded')
+        what += ` ${addrLink(t.account)}${t.amount ? ` (${bnb(t.amount)})` : ''}`;
+      if (t.kind === 'resolved')
+        what = t.status === 'Void' ? 'Voided: everyone refunded' : `Result published: ${t.status.toUpperCase()}`;
+      if (t.price != null)
+        what += ` ${priceText(t.price, c.quoteSymbol)} (mainnet block <a href="${MAINNET_EXPLORER}/block/${t.sourceBlock}" target="_blank" rel="noopener">${t.sourceBlock}</a>)`;
+      return `<li>${what} · ${txLink(t.tx)}</li>`;
     })
-    .join("")
-  let verdict = ""
+    .join('');
+  let verdict = '';
   if (c.revealed && c.entryPrice && c.exitPrice) {
-    const m = c.revealed.moveBps / 10000
-    const target = c.entryPrice * (1 + (c.revealed.up ? m : -m))
-    const ok = c.revealed.up ? c.exitPrice >= target : c.exitPrice <= target
-    verdict = `<p class="verdict">Called ${c.revealed.up ? "up" : "down"} at least ${pctMove(c.revealed.moveBps)} from ${priceText(c.entryPrice, c.quoteSymbol)}: target ${c.revealed.up ? "≥" : "≤"} ${priceText(target, c.quoteSymbol)}. End ${priceText(c.exitPrice, c.quoteSymbol)} → ${ok ? "right" : "wrong"}.</p>`
+    const m = c.revealed.moveBps / 10000;
+    const target = c.entryPrice * (1 + (c.revealed.up ? m : -m));
+    const ok = c.revealed.up ? c.exitPrice >= target : c.exitPrice <= target;
+    verdict = `<p class="verdict">Called ${c.revealed.up ? 'up' : 'down'} at least ${pctMove(c.revealed.moveBps)} from ${priceText(c.entryPrice, c.quoteSymbol)}: target ${c.revealed.up ? '≥' : '≤'} ${priceText(target, c.quoteSymbol)}. End ${priceText(c.exitPrice, c.quoteSymbol)} → ${ok ? 'right' : 'wrong'}.</p>`;
   }
-  $("proof").innerHTML = `<h3>Check it yourself</h3>
+  $('proof').innerHTML = `<h3>Check it yourself</h3>
     <h4>Who can read this call</h4>
     ${status}
-    <ul class="proof-list">${access || "<li>No grants found yet.</li>"}${delegations}</ul>
+    <ul class="proof-list">${access || '<li>No grants found yet.</li>'}${delegations}</ul>
     <div class="proof-try">
-      <label class="field">Is this address allowed? <input id="aclAddr" placeholder="0x… any address" value="${esc(S.account || "")}" autocomplete="off" spellcheck="false"></label>
+      <label class="field">Is this address allowed? <input id="aclAddr" placeholder="0x… any address" value="${esc(S.account || '')}" autocomplete="off" spellcheck="false"></label>
       <button class="ghost" id="aclCheck">Ask the access list on BNB Chain</button>
       <div class="msg" id="aclOut"></div>
     </div>
-    ${c.revealed && d.public ? `<div class="proof-try"><button class="ghost" id="pubDecrypt">Decrypt it publicly yourself</button><div class="msg" id="pubOut">Asks Zama's key holders in this browser, no wallet needed, and compares with what the contract stored.</div></div>` : ""}
+    ${c.revealed && d.public ? `<div class="proof-try"><button class="ghost" id="pubDecrypt">Decrypt it publicly yourself</button><div class="msg" id="pubOut">Asks Zama's key holders in this browser, no wallet needed, and compares with what the contract stored.</div></div>` : ''}
     <h4>Receipts</h4>
     <ol class="proof-list">${timeline}</ol>
     ${verdict}
-    <p class="msg">Ciphertexts: direction <code>${short(d.handles.up)}</code>, move <code>${short(d.handles.moveBps)}</code>. Access list: ${addrLink(d.acl)}.</p>`
-  $("aclCheck").onclick = async () => {
-    const who = $("aclAddr").value.trim()
-    const out = $("aclOut")
-    if (!isAddress(who)) return (out.textContent = "Enter an address (0x…).")
-    out.textContent = "Reading the access list on BNB Chain testnet…"
+    <p class="msg">Ciphertexts: direction <code>${short(d.handles.up)}</code>, move <code>${short(d.handles.moveBps)}</code>. Access list: ${addrLink(d.acl)}.</p>`;
+  $('aclCheck').onclick = async () => {
+    const who = $('aclAddr').value.trim();
+    const out = $('aclOut');
+    if (!isAddress(who)) return (out.textContent = 'Enter an address (0x…).');
+    out.textContent = 'Reading the access list on BNB Chain testnet…';
     try {
       const [up, move, pub] = await publicClient.multicall({
         contracts: [
-          { address: d.acl, abi: aclAbi, functionName: "isAllowed", args: [d.handles.up, who] },
-          { address: d.acl, abi: aclAbi, functionName: "isAllowed", args: [d.handles.moveBps, who] },
-          { address: d.acl, abi: aclAbi, functionName: "isAllowedForDecryption", args: [d.handles.up] }
+          { address: d.acl, abi: aclAbi, functionName: 'isAllowed', args: [d.handles.up, who] },
+          { address: d.acl, abi: aclAbi, functionName: 'isAllowed', args: [d.handles.moveBps, who] },
+          { address: d.acl, abi: aclAbi, functionName: 'isAllowedForDecryption', args: [d.handles.up] },
         ],
-        allowFailure: false
-      })
+        allowFailure: false,
+      });
       out.innerHTML = pub
         ? `Public: anyone can decrypt it now.`
         : up && move
           ? `<b>Allowed.</b> ${short(who)} is on the access list for both ciphertexts and can decrypt the call with a signed permit.`
-          : `<b>Not allowed.</b> ${short(who)} is not on the access list${up || move ? " for both ciphertexts" : ""}, and the call is not public: Zama's key holders will not decrypt it for this address.`
+          : `<b>Not allowed.</b> ${short(who)} is not on the access list${up || move ? ' for both ciphertexts' : ''}, and the call is not public: Zama's key holders will not decrypt it for this address.`;
     } catch (e) {
-      out.textContent = errText(e)
+      out.textContent = errText(e);
     }
-  }
-  if ($("pubDecrypt"))
-    $("pubDecrypt").onclick = async () => {
-      const out = $("pubOut")
-      out.textContent = "Loading decryption (first time only, a few seconds)…"
+  };
+  if ($('pubDecrypt'))
+    $('pubDecrypt').onclick = async () => {
+      const out = $('pubOut');
+      out.textContent = 'Loading decryption (first time only, a few seconds)…';
       try {
-        const f = await getFhevm()
-        out.textContent = "Asking Zama's key holders…"
-        const res = await f.decryptPublicValuesWithSignatures({ encryptedValues: [d.handles.up, d.handles.moveBps] })
-        const [up, move] = res.clearValues.map((v) => v.value)
-        const same2 = Boolean(up) === c.revealed.up && Number(move) === c.revealed.moveBps
-        out.innerHTML = `Decrypted: <b>${up ? "up" : "down"} at least ${pctMove(Number(move))}</b>, signed by Zama's key holders. ${same2 ? "Matches what the contract stored." : "Does not match what the contract stored."}`
+        const f = await getFhevm();
+        out.textContent = "Asking Zama's key holders…";
+        const res = await f.decryptPublicValuesWithSignatures({ encryptedValues: [d.handles.up, d.handles.moveBps] });
+        const [up, move] = res.clearValues.map((v) => v.value);
+        const same2 = Boolean(up) === c.revealed.up && Number(move) === c.revealed.moveBps;
+        out.innerHTML = `Decrypted: <b>${up ? 'up' : 'down'} at least ${pctMove(Number(move))}</b>, signed by Zama's key holders. ${same2 ? 'Matches what the contract stored.' : 'Does not match what the contract stored.'}`;
       } catch (e) {
-        out.textContent = errText(e)
+        out.textContent = errText(e);
       }
-    }
+    };
 }
 
 // ---------------------------------------------------------------- render: calls
 
 const SORTS = {
-  open: [["ending", "Ending soon"], ["best", "Best callers"], ["newest", "Newest"], ["cheapest", "Cheapest"], ["popular", "Most unlocked"]],
-  ended: [["recent", "Recently ended"], ["best", "Best callers"]],
-  mine: [["ending", "Open first"], ["newest", "Newest"], ["recent", "Recently ended"]],
-  all: [["ending", "Open first"], ["newest", "Newest"], ["best", "Best callers"]]
-}
+  open: [
+    ['ending', 'Ending soon'],
+    ['best', 'Best callers'],
+    ['newest', 'Newest'],
+    ['cheapest', 'Cheapest'],
+    ['popular', 'Most unlocked'],
+  ],
+  ended: [
+    ['recent', 'Recently ended'],
+    ['best', 'Best callers'],
+  ],
+  mine: [
+    ['ending', 'Open first'],
+    ['newest', 'Newest'],
+    ['recent', 'Recently ended'],
+  ],
+  all: [
+    ['ending', 'Open first'],
+    ['newest', 'Newest'],
+    ['best', 'Best callers'],
+  ],
+};
 
 function renderTokenFilter() {
-  const sel = $("cAsset")
-  const cur = S.calls.token
-  sel.innerHTML = `<option value="all">All tokens</option>` + S.summary.tokens.map((t) => `<option value="${t.token}" ${same(t.token, cur) ? "selected" : ""}>${esc(t.symbol)}${t.openCalls ? ` (${t.openCalls})` : ""}</option>`).join("")
+  const sel = $('cAsset');
+  const cur = S.calls.token;
+  sel.innerHTML =
+    `<option value="all">All tokens</option>` +
+    S.summary.tokens
+      .map(
+        (t) =>
+          `<option value="${t.token}" ${same(t.token, cur) ? 'selected' : ''}>${esc(t.symbol)}${t.openCalls ? ` (${t.openCalls})` : ''}</option>`,
+      )
+      .join('');
 }
 
 function renderCalls() {
-  const v = S.calls
-  for (const b of document.querySelectorAll("[data-status]")) b.classList.toggle("on", b.dataset.status === v.status)
-  const opts = SORTS[v.status]
-  if (!opts.some(([k]) => k === v.sort)) v.sort = opts[0][0]
-  $("cSort").innerHTML = opts.map(([k, l]) => `<option value="${k}" ${k === v.sort ? "selected" : ""}>${l}</option>`).join("")
+  const v = S.calls;
+  for (const b of document.querySelectorAll('[data-status]')) b.classList.toggle('on', b.dataset.status === v.status);
+  const opts = SORTS[v.status];
+  if (!opts.some(([k]) => k === v.sort)) v.sort = opts[0][0];
+  $('cSort').innerHTML = opts
+    .map(([k, l]) => `<option value="${k}" ${k === v.sort ? 'selected' : ''}>${l}</option>`)
+    .join('');
   const emptyText = {
-    open: v.q || v.token !== "all" ? "No open calls match." : "No open calls right now. Look at ended ones, or post the first.",
-    ended: "Nothing has ended yet.",
-    mine: S.account ? "You have not posted or unlocked any call yet." : "Connect your wallet to see your calls.",
-    all: "No calls match."
-  }[v.status]
-  $("callsCount").textContent = v.total ? `Showing ${v.items.length} of ${v.total}` : ""
-  $("callsGrid").innerHTML = v.items.length ? v.items.map((c) => callCard(c)).join("") : `<p class="empty">${emptyText}</p>`
-  $("callsMore").hidden = v.items.length >= v.total
-  wireCards($("callsGrid"))
+    open:
+      v.q || v.token !== 'all'
+        ? 'No open calls match.'
+        : 'No open calls right now. Look at ended ones, or post the first.',
+    ended: 'Nothing has ended yet.',
+    mine: S.account ? 'You have not posted or unlocked any call yet.' : 'Connect your wallet to see your calls.',
+    all: 'No calls match.',
+  }[v.status];
+  $('callsCount').textContent = v.total ? `Showing ${v.items.length} of ${v.total}` : '';
+  $('callsGrid').innerHTML = v.items.length
+    ? v.items.map((c) => callCard(c)).join('')
+    : `<p class="empty">${emptyText}</p>`;
+  $('callsMore').hidden = v.items.length >= v.total;
+  wireCards($('callsGrid'));
 }
 
 // ---------------------------------------------------------------- render: callers and one caller
 
 function renderCallers() {
-  const v = S.callers
-  for (const b of document.querySelectorAll("[data-min]")) b.classList.toggle("on", Number(b.dataset.min) === v.min)
-  $("kSort").value = v.sort
-  $("callersCount").textContent = v.total ? `Showing ${v.items.length} of ${v.total}` : ""
-  $("callersList").innerHTML = v.items.length
+  const v = S.callers;
+  for (const b of document.querySelectorAll('[data-min]')) b.classList.toggle('on', Number(b.dataset.min) === v.min);
+  $('kSort').value = v.sort;
+  $('callersCount').textContent = v.total ? `Showing ${v.items.length} of ${v.total}` : '';
+  $('callersList').innerHTML = v.items.length
     ? v.items
         .map(
           (c) => `<a class="caller-row" href="#caller/${c.address}">
-        <span class="rank" title="${c.rank ? "" : `Ranked after ${MIN_RANKED} settled calls`}">${c.rank ? `#${c.rank}` : "—"}</span>
-        <div class="who">${avatar(c.address, c.name)}<span class="who-text"><b>${esc(c.name || short(c.address))}</b><span>${short(c.address)}${same(c.address, S.account) ? " · you" : ""}</span></span></div>
+        <span class="rank" title="${c.rank ? '' : `Ranked after ${MIN_RANKED} settled calls`}">${c.rank ? `#${c.rank}` : '—'}</span>
+        <div class="who">${avatar(c.address, c.name)}<span class="who-text"><b>${esc(c.name || short(c.address))}</b><span>${short(c.address)}${same(c.address, S.account) ? ' · you' : ''}</span></span></div>
         <div class="stat"><b><span style="color:var(--up)">${c.right}</span> – <span style="color:var(--down)">${c.wrong}</span></b><span>right – wrong</span></div>
-        <div class="stat hide-sm"><b>${c.settled ? rightRate(c) : "—"}</b><span>of calls right</span><div class="bar"><i style="width:${(c.hitRate ?? 0) * 100}%"></i></div></div>
-        <div class="stat hide-sm"><b>${c.avgMoveBps == null ? "—" : pctMove(c.avgMoveBps)}</b><span>average target</span></div>
-        <span class="ghost">${c.open ? `${c.open} open` : "Record"}</span>
-      </a>`
+        <div class="stat hide-sm"><b>${c.settled ? rightRate(c) : '—'}</b><span>of calls right</span><div class="bar"><i style="width:${(c.hitRate ?? 0) * 100}%"></i></div></div>
+        <div class="stat hide-sm"><b>${c.avgMoveBps == null ? '—' : pctMove(c.avgMoveBps)}</b><span>average target</span></div>
+        <span class="ghost">${c.open ? `${c.open} open` : 'Record'}</span>
+      </a>`,
         )
-        .join("")
-    : `<p class="empty">${v.q || v.min ? "No callers match." : "No callers yet. Be the first: post a call."}</p>`
-  $("callersMore").hidden = v.items.length >= v.total
+        .join('')
+    : `<p class="empty">${v.q || v.min ? 'No callers match.' : 'No callers yet. Be the first: post a call.'}</p>`;
+  $('callersMore').hidden = v.items.length >= v.total;
 }
 
 function renderProfile() {
-  const v = S.profile
-  const c = v.info
-  if (!c) return
-  const n = c.settled || 0
-  $("profile").innerHTML = `<div class="profile-head">${avatar(c.address, c.name)}<div><h2>${esc(c.name || short(c.address))}</h2><span><a href="${EXPLORER}/address/${c.address}">${c.address}</a>${same(c.address, S.account) ? " · you" : ""}</span></div></div>
+  const v = S.profile;
+  const c = v.info;
+  if (!c) return;
+  const n = c.settled || 0;
+  $('profile').innerHTML =
+    `<div class="profile-head">${avatar(c.address, c.name)}<div><h2>${esc(c.name || short(c.address))}</h2><span><a href="${EXPLORER}/address/${c.address}">${c.address}</a>${same(c.address, S.account) ? ' · you' : ''}</span></div></div>
     <div class="stats">
-      <div><b>${c.rank ? `#${c.rank}` : "—"}</b><span>${c.rank ? "rank" : `ranked after ${MIN_RANKED} settled calls`}</span></div>
+      <div><b>${c.rank ? `#${c.rank}` : '—'}</b><span>${c.rank ? 'rank' : `ranked after ${MIN_RANKED} settled calls`}</span></div>
       <div><b><span style="color:var(--up)">${c.right ?? 0}</span> – <span style="color:var(--down)">${c.wrong ?? 0}</span></b><span>right – wrong</span></div>
-      <div><b>${n ? rightRate(c) : "—"}</b><span>of settled calls right</span></div>
-      <div title="Of the calls where the token moved as far as the target, how many went the way this caller said. A coin gets about half."><b>${c.moved ? `${pct0(c.right / c.moved)} <small>(${c.right} of ${c.moved})</small>` : "—"}</b><span>direction right, when the token moved that far</span></div>
-      <div title="How often the token moved as far as the target, up or down. Low means the targets are too far."><b>${n ? `${pct0((c.moved ?? 0) / n)} <small>(${c.moved ?? 0} of ${n})</small>` : "—"}</b><span>targets the token reached, either way</span></div>
-      <div><b>${c.avgMoveBps == null ? "—" : pctMove(c.avgMoveBps)}</b><span>average target</span></div>
+      <div><b>${n ? rightRate(c) : '—'}</b><span>of settled calls right</span></div>
+      <div title="Of the calls where the token moved as far as the target, how many went the way this caller said. A coin gets about half."><b>${c.moved ? `${pct0(c.right / c.moved)} <small>(${c.right} of ${c.moved})</small>` : '—'}</b><span>direction right, when the token moved that far</span></div>
+      <div title="How often the token moved as far as the target, up or down. Low means the targets are too far."><b>${n ? `${pct0((c.moved ?? 0) / n)} <small>(${c.moved ?? 0} of ${n})</small>` : '—'}</b><span>targets the token reached, either way</span></div>
+      <div><b>${c.avgMoveBps == null ? '—' : pctMove(c.avgMoveBps)}</b><span>average target</span></div>
       <div><b>${bnb(c.earned ?? 0)}</b><span>earned from right calls</span></div>
       <div><b>${c.open ?? 0}</b><span>open now</span></div>
     </div>
-    ${v.streak.length ? `<div class="streak">Last ${v.streak.length}, oldest first: ${v.streak.map((x) => `<i class="${x.status === "Right" ? "r" : x.status === "Wrong" ? "w" : "v"}" title="${esc(x.asset)} ${x.status} ${when(x.expiry)}"></i>`).join("")}</div>` : ""}`
-  for (const b of document.querySelectorAll("[data-pstatus]")) b.classList.toggle("on", b.dataset.pstatus === v.status)
-  $("profileCount").textContent = v.total ? `Showing ${v.items.length} of ${v.total}` : ""
-  $("profileGrid").innerHTML = v.items.length ? v.items.map((x) => callCard(x, { hideCaller: true })).join("") : `<p class="empty">${v.status === "open" ? "No open calls from this caller right now." : "No past calls yet."}</p>`
-  $("profileMore").hidden = v.items.length >= v.total
-  wireCards($("profileGrid"))
+    ${v.streak.length ? `<div class="streak">Last ${v.streak.length}, oldest first: ${v.streak.map((x) => `<i class="${x.status === 'Right' ? 'r' : x.status === 'Wrong' ? 'w' : 'v'}" title="${esc(x.asset)} ${x.status} ${when(x.expiry)}"></i>`).join('')}</div>` : ''}`;
+  for (const b of document.querySelectorAll('[data-pstatus]')) b.classList.toggle('on', b.dataset.pstatus === v.status);
+  $('profileCount').textContent = v.total ? `Showing ${v.items.length} of ${v.total}` : '';
+  $('profileGrid').innerHTML = v.items.length
+    ? v.items.map((x) => callCard(x, { hideCaller: true })).join('')
+    : `<p class="empty">${v.status === 'open' ? 'No open calls from this caller right now.' : 'No past calls yet.'}</p>`;
+  $('profileMore').hidden = v.items.length >= v.total;
+  wireCards($('profileGrid'));
 }
 
 // ---------------------------------------------------------------- post form
 
-const formMove = () => Number($("fMove").value)
-const formPrice = () => Number($("fPrice").value)
+const formMove = () => Number($('fMove').value);
+const formPrice = () => Number($('fPrice').value);
 
 function renderPost() {
-  if (!S.summary) return
-  const t = S.form.token
-  $("fTokenPicked").innerHTML = t
-    ? `<div class="picked"><b>${esc(t.symbol)}</b> <span>/ ${esc(t.quoteSymbol)}</span> <small>${esc(t.name || "")} · ${short(t.token)} · now ${priceText(t.price, t.quoteSymbol)}</small> <button type="button" class="ghost" id="fTokenClear">Change</button></div>`
-    : ""
-  $("fTokenSearchWrap").hidden = !!t
-  if ($("fTokenClear")) $("fTokenClear").onclick = () => ((S.form.token = null), renderPost(), $("fTokenSearch").focus())
-  $("nameNudge").innerHTML = S.account && !S.myName ? `<div class="nudge"><span>Buyers will see your name next to your record. You have not set one yet.</span><button class="ghost" id="nudgeName">Set my name</button></div>` : ""
-  if ($("nudgeName")) $("nudgeName").onclick = editName
-  updatePreview()
+  if (!S.summary) return;
+  const t = S.form.token;
+  $('fTokenPicked').innerHTML = t
+    ? `<div class="picked"><b>${esc(t.symbol)}</b> <span>/ ${esc(t.quoteSymbol)}</span> <small>${esc(t.name || '')} · ${short(t.token)} · now ${priceText(t.price, t.quoteSymbol)}</small> <button type="button" class="ghost" id="fTokenClear">Change</button></div>`
+    : '';
+  $('fTokenSearchWrap').hidden = !!t;
+  if ($('fTokenClear'))
+    $('fTokenClear').onclick = () => ((S.form.token = null), renderPost(), $('fTokenSearch').focus());
+  $('nameNudge').innerHTML =
+    S.account && !S.myName
+      ? `<div class="nudge"><span>Buyers will see your name next to your record. You have not set one yet.</span><button class="ghost" id="nudgeName">Set my name</button></div>`
+      : '';
+  if ($('nudgeName')) $('nudgeName').onclick = editName;
+  updatePreview();
 }
 
 async function searchTokens() {
-  const q = $("fTokenSearch").value.trim()
-  const box = $("fTokenResults")
-  const list = S.summary.tokens.filter((t) => !q || t.symbol.toLowerCase().includes(q.toLowerCase()) || (t.name || "").toLowerCase().includes(q.toLowerCase()) || t.token.toLowerCase().startsWith(q.toLowerCase()))
-  let html = list.slice(0, 8).map((t) => `<button type="button" class="token-opt" data-token="${t.token}"><b>${esc(t.symbol)}</b> <span>/ ${esc(t.quoteSymbol)}</span> <small>${esc(t.name || "")}${t.source === "openfour" ? " · OpenFour" : ""} · now ${priceText(t.price, t.quoteSymbol)}${t.openCalls ? ` · ${t.openCalls} open` : ""}</small></button>`).join("")
-  let pasted = null
+  const q = $('fTokenSearch').value.trim();
+  const box = $('fTokenResults');
+  const list = S.summary.tokens.filter(
+    (t) =>
+      !q ||
+      t.symbol.toLowerCase().includes(q.toLowerCase()) ||
+      (t.name || '').toLowerCase().includes(q.toLowerCase()) ||
+      t.token.toLowerCase().startsWith(q.toLowerCase()),
+  );
+  let html = list
+    .slice(0, 8)
+    .map(
+      (t) =>
+        `<button type="button" class="token-opt" data-token="${t.token}"><b>${esc(t.symbol)}</b> <span>/ ${esc(t.quoteSymbol)}</span> <small>${esc(t.name || '')}${t.source === 'openfour' ? ' · OpenFour' : ''} · now ${priceText(t.price, t.quoteSymbol)}${t.openCalls ? ` · ${t.openCalls} open` : ''}</small></button>`,
+    )
+    .join('');
+  let pasted = null;
   if (isAddress(q) && !list.some((t) => same(t.token, q))) {
-    box.innerHTML = `<div class="msg">Checking this address on Four.meme…</div>`
+    box.innerHTML = `<div class="msg">Checking this address on Four.meme…</div>`;
     try {
-      const d = await api(`/api/token/${q}`)
-      if ($("fTokenSearch").value.trim() !== q) return
-      if (!d.fourMeme && d.notToken === "wallet") html = `<div class="msg bad">This is a wallet address, not a token. On four.meme, open the token's page and copy its contract address (CA), or the address after <code>four.meme/token/</code> in the page's link.</div>`
-      else if (!d.fourMeme) html = `<div class="msg bad">This contract is not a Four.meme token on BNB Chain mainnet (classic or OpenFour), so the price relay will not price it.</div>`
+      const d = await api(`/api/token/${q}`);
+      if ($('fTokenSearch').value.trim() !== q) return;
+      if (!d.fourMeme && d.notToken === 'wallet')
+        html = `<div class="msg bad">This is a wallet address, not a token. On four.meme, open the token's page and copy its contract address (CA), or the address after <code>four.meme/token/</code> in the page's link.</div>`;
+      else if (!d.fourMeme)
+        html = `<div class="msg bad">This contract is not a Four.meme token on BNB Chain mainnet (classic or OpenFour), so the price relay will not price it.</div>`;
       else {
-        pasted = { token: q, symbol: d.fourMeme.symbol, name: d.fourMeme.name, quoteSymbol: d.fourMeme.quoteSymbol, graduated: d.fourMeme.graduated, source: d.fourMeme.source, price: d.price, openCalls: d.openCalls }
-        const where = pasted.source === "openfour" ? (pasted.graduated ? "OpenFour, left its curve" : "OpenFour, on its curve") : pasted.graduated ? "on PancakeSwap" : "on the bonding curve"
-        html = `<button type="button" class="token-opt" data-token="${q}"><b>${esc(pasted.symbol)}</b> <span>/ ${esc(pasted.quoteSymbol)}</span> <small>${esc(pasted.name)} · ${where} · now ${priceText(pasted.price, pasted.quoteSymbol)}</small></button>`
+        pasted = {
+          token: q,
+          symbol: d.fourMeme.symbol,
+          name: d.fourMeme.name,
+          quoteSymbol: d.fourMeme.quoteSymbol,
+          graduated: d.fourMeme.graduated,
+          source: d.fourMeme.source,
+          price: d.price,
+          openCalls: d.openCalls,
+        };
+        const where =
+          pasted.source === 'openfour'
+            ? pasted.graduated
+              ? 'OpenFour, left its curve'
+              : 'OpenFour, on its curve'
+            : pasted.graduated
+              ? 'on PancakeSwap'
+              : 'on the bonding curve';
+        html = `<button type="button" class="token-opt" data-token="${q}"><b>${esc(pasted.symbol)}</b> <span>/ ${esc(pasted.quoteSymbol)}</span> <small>${esc(pasted.name)} · ${where} · now ${priceText(pasted.price, pasted.quoteSymbol)}</small></button>`;
       }
     } catch (e) {
-      html = `<div class="msg bad">${esc(e.message)}</div>`
+      html = `<div class="msg bad">${esc(e.message)}</div>`;
     }
   } else if (!list.length) {
-    html = `<div class="msg">No token here matches. Paste any Four.meme token address (copy it from <a href="https://four.meme" target="_blank" rel="noopener">four.meme</a>).</div>`
+    html = `<div class="msg">No token here matches. Paste any Four.meme token address (copy it from <a href="https://four.meme" target="_blank" rel="noopener">four.meme</a>).</div>`;
   }
-  box.innerHTML = html
-  for (const b of box.querySelectorAll("[data-token]")) {
+  box.innerHTML = html;
+  for (const b of box.querySelectorAll('[data-token]')) {
     b.onclick = () => {
-      S.form.token = pasted && same(pasted.token, b.dataset.token) ? pasted : S.summary.tokens.find((t) => same(t.token, b.dataset.token))
-      box.innerHTML = ""
-      $("fTokenSearch").value = ""
-      renderPost()
-    }
+      S.form.token =
+        pasted && same(pasted.token, b.dataset.token)
+          ? pasted
+          : S.summary.tokens.find((t) => same(t.token, b.dataset.token));
+      box.innerHTML = '';
+      $('fTokenSearch').value = '';
+      renderPost();
+    };
   }
 }
 
 function updatePreview() {
-  const t = S.form.token
-  const move = Math.max(1, formMove() || 0)
-  const price = formPrice() || 0
-  const bond = Math.max(price, MIN_BOND_BNB)
-  const total = bond + POST_FEE_BNB
-  const ends = now() + S.form.hours * 3600
-  const target = t?.price ? t.price * (1 + ((S.form.up ? 1 : -1) * move) / 100) : null
-  $("postPreview").innerHTML = `<h3>Your call, as buyers will read it</h3>
-    <div class="open-call ${S.form.up ? "up" : "down"}">
-      <div class="dir">${S.form.up ? "▲ UP" : "▼ DOWN"} AT LEAST ${move.toFixed(move % 1 ? 1 : 0)}%</div>
-      <div class="target">${t ? `≈ ${S.form.up ? "≥" : "≤"} ${priceText(target, t.quoteSymbol)}` : "Pick a token"} </div>
-      <p>${t ? `Right if ${esc(t.symbol)} is ${S.form.up ? "at or above" : "at or below"} the target at the end, ${when(ends)}. The exact start is the first relayed price after you post. Everyone can read the call once it settles.` : "Search for a Four.meme token above."}</p>
-    </div>`
-  $("postCosts").innerHTML = `<h3>Money</h3>
+  const t = S.form.token;
+  const move = Math.max(1, formMove() || 0);
+  const price = formPrice() || 0;
+  const bond = Math.max(price, MIN_BOND_BNB);
+  const total = bond + POST_FEE_BNB;
+  const ends = now() + S.form.hours * 3600;
+  const target = t?.price ? t.price * (1 + ((S.form.up ? 1 : -1) * move) / 100) : null;
+  $('postPreview').innerHTML = `<h3>Your call, as buyers will read it</h3>
+    <div class="open-call ${S.form.up ? 'up' : 'down'}">
+      <div class="dir">${S.form.up ? '▲ UP' : '▼ DOWN'} AT LEAST ${move.toFixed(move % 1 ? 1 : 0)}%</div>
+      <div class="target">${t ? `≈ ${S.form.up ? '≥' : '≤'} ${priceText(target, t.quoteSymbol)}` : 'Pick a token'} </div>
+      <p>${t ? `Right if ${esc(t.symbol)} is ${S.form.up ? 'at or above' : 'at or below'} the target at the end, ${when(ends)}. The exact start is the first relayed price after you post. Everyone can read the call once it settles.` : 'Search for a Four.meme token above.'}</p>
+    </div>`;
+  $('postCosts').innerHTML = `<h3>Money</h3>
     <dl>
       <dt>You send now</dt><dd><b>${bnb(total)}</b><br><small>bond ${bnb(bond)} + posting fee ${bnb(POST_FEE_BNB)}</small></dd>
       <dt>Each buyer pays</dt><dd>${bnb(price)}</dd>
@@ -755,233 +937,267 @@ function updatePreview() {
       <dt>Wrong, someone bought</dt><dd>bond burned, buyers refunded</dd>
       <dt>Posting fee</dt><dd>kept, right or wrong</dd>
       <dt>Network fee</dt><dd>under 0.0001 tBNB</dd>
-    </dl>`
-  const b = $("postBtn")
+    </dl>`;
+  const b = $('postBtn');
   if (!S.account) {
-    b.textContent = "Connect wallet to post"
-    b.disabled = false
-    b.onclick = () => connect()
+    b.textContent = 'Connect wallet to post';
+    b.disabled = false;
+    b.onclick = () => connect();
   } else {
-    b.textContent = t ? `Encrypt and post · ${bnb(total)}` : "Pick a token first"
-    b.disabled = !t
-    b.onclick = post
+    b.textContent = t ? `Encrypt and post · ${bnb(total)}` : 'Pick a token first';
+    b.disabled = !t;
+    b.onclick = post;
   }
 }
 
 function wireForm() {
-  for (const b of document.querySelectorAll("[data-dir]")) {
+  for (const b of document.querySelectorAll('[data-dir]')) {
     b.onclick = () => {
-      S.form.up = b.dataset.dir === "up"
-      for (const x of document.querySelectorAll("[data-dir]")) x.classList.toggle("on", x === b)
-      updatePreview()
-    }
+      S.form.up = b.dataset.dir === 'up';
+      for (const x of document.querySelectorAll('[data-dir]')) x.classList.toggle('on', x === b);
+      updatePreview();
+    };
   }
-  for (const b of $("fHours").querySelectorAll("button")) {
+  for (const b of $('fHours').querySelectorAll('button')) {
     b.onclick = () => {
-      S.form.hours = Number(b.dataset.h)
-      for (const x of $("fHours").querySelectorAll("button")) x.classList.toggle("on", x === b)
-      updatePreview()
-    }
+      S.form.hours = Number(b.dataset.h);
+      for (const x of $('fHours').querySelectorAll('button')) x.classList.toggle('on', x === b);
+      updatePreview();
+    };
   }
-  for (const q of document.querySelectorAll(".quick")) {
-    for (const b of q.querySelectorAll("button")) {
+  for (const q of document.querySelectorAll('.quick')) {
+    for (const b of q.querySelectorAll('button')) {
       b.onclick = () => {
-        $(q.dataset.for).value = b.dataset.v
-        updatePreview()
-      }
+        $(q.dataset.for).value = b.dataset.v;
+        updatePreview();
+      };
     }
   }
-  $("fMove").oninput = updatePreview
-  $("fPrice").oninput = updatePreview
-  let timer
-  $("fTokenSearch").oninput = () => (clearTimeout(timer), (timer = setTimeout(searchTokens, 250)))
-  $("fTokenSearch").onfocus = searchTokens
+  $('fMove').oninput = updatePreview;
+  $('fPrice').oninput = updatePreview;
+  let timer;
+  $('fTokenSearch').oninput = () => (clearTimeout(timer), (timer = setTimeout(searchTokens, 250)));
+  $('fTokenSearch').onfocus = searchTokens;
 }
 
 function wireLists() {
   const debounce = (fn, ms = 300) => {
-    let t
-    return (...a) => (clearTimeout(t), (t = setTimeout(() => fn(...a), ms)))
-  }
-  for (const b of document.querySelectorAll("[data-status]")) {
+    let t;
+    return (...a) => (clearTimeout(t), (t = setTimeout(() => fn(...a), ms)));
+  };
+  for (const b of document.querySelectorAll('[data-status]')) {
     b.onclick = async () => {
-      S.calls.status = b.dataset.status
-      S.calls.sort = SORTS[S.calls.status][0][0]
-      if (S.calls.status === "mine" && !S.account && !(await connect())) return
-      loadCalls()
-    }
+      S.calls.status = b.dataset.status;
+      S.calls.sort = SORTS[S.calls.status][0][0];
+      if (S.calls.status === 'mine' && !S.account && !(await connect())) return;
+      loadCalls();
+    };
   }
-  $("cAsset").onchange = () => ((S.calls.token = $("cAsset").value), loadCalls())
-  $("cSort").onchange = () => ((S.calls.sort = $("cSort").value), loadCalls())
-  $("cSearch").oninput = debounce(() => ((S.calls.q = $("cSearch").value.trim()), loadCalls()))
-  $("callsMore").onclick = () => loadCalls({ more: true })
-  for (const b of document.querySelectorAll("[data-min]")) b.onclick = () => ((S.callers.min = Number(b.dataset.min)), loadCallers())
-  $("kSort").onchange = () => ((S.callers.sort = $("kSort").value), loadCallers())
-  $("kSearch").oninput = debounce(() => ((S.callers.q = $("kSearch").value.trim()), loadCallers()))
-  $("callersMore").onclick = () => loadCallers({ more: true })
-  for (const b of document.querySelectorAll("[data-pstatus]")) b.onclick = () => ((S.profile.status = b.dataset.pstatus), loadProfile())
-  $("profileMore").onclick = () => loadProfile({ more: true })
+  $('cAsset').onchange = () => ((S.calls.token = $('cAsset').value), loadCalls());
+  $('cSort').onchange = () => ((S.calls.sort = $('cSort').value), loadCalls());
+  $('cSearch').oninput = debounce(() => ((S.calls.q = $('cSearch').value.trim()), loadCalls()));
+  $('callsMore').onclick = () => loadCalls({ more: true });
+  for (const b of document.querySelectorAll('[data-min]'))
+    b.onclick = () => ((S.callers.min = Number(b.dataset.min)), loadCallers());
+  $('kSort').onchange = () => ((S.callers.sort = $('kSort').value), loadCallers());
+  $('kSearch').oninput = debounce(() => ((S.callers.q = $('kSearch').value.trim()), loadCallers()));
+  $('callersMore').onclick = () => loadCallers({ more: true });
+  for (const b of document.querySelectorAll('[data-pstatus]'))
+    b.onclick = () => ((S.profile.status = b.dataset.pstatus), loadProfile());
+  $('profileMore').onclick = () => loadProfile({ more: true });
 }
 
 // ---------------------------------------------------------------- wallet and networks
 
 async function switchTo(chainId, params) {
   try {
-    await window.ethereum.request({ method: "wallet_switchEthereumChain", params: [{ chainId }] })
+    await window.ethereum.request({ method: 'wallet_switchEthereumChain', params: [{ chainId }] });
   } catch (e) {
-    if (e.code !== 4902) throw e
-    await window.ethereum.request({ method: "wallet_addEthereumChain", params: [params] })
+    if (e.code !== 4902) throw e;
+    await window.ethereum.request({ method: 'wallet_addEthereumChain', params: [params] });
   }
 }
-const toTestnet = () => switchTo("0x61", { chainId: "0x61", chainName: "BNB Smart Chain Testnet", nativeCurrency: { name: "tBNB", symbol: "tBNB", decimals: 18 }, rpcUrls: [RPC], blockExplorerUrls: [EXPLORER] })
-const toMainnet = () => switchTo("0x38", { chainId: "0x38", chainName: "BNB Smart Chain", nativeCurrency: { name: "BNB", symbol: "BNB", decimals: 18 }, rpcUrls: [MAINNET_RPC], blockExplorerUrls: [MAINNET_EXPLORER] })
+const toTestnet = () =>
+  switchTo('0x61', {
+    chainId: '0x61',
+    chainName: 'BNB Smart Chain Testnet',
+    nativeCurrency: { name: 'tBNB', symbol: 'tBNB', decimals: 18 },
+    rpcUrls: [RPC],
+    blockExplorerUrls: [EXPLORER],
+  });
+const toMainnet = () =>
+  switchTo('0x38', {
+    chainId: '0x38',
+    chainName: 'BNB Smart Chain',
+    nativeCurrency: { name: 'BNB', symbol: 'BNB', decimals: 18 },
+    rpcUrls: [MAINNET_RPC],
+    blockExplorerUrls: [MAINNET_EXPLORER],
+  });
 
 async function connect() {
   if (!window.ethereum) {
     modal(
-      "You need a browser wallet",
-      `<p>To unlock or post a call, install <a href="https://metamask.io/download/">MetaMask</a> (or another browser wallet), then come back. On a phone, open this page in the MetaMask app's browser.</p><p class="msg">Without a wallet you can still read every call, record and result on this page.</p>`
-    )
-    return false
+      'You need a browser wallet',
+      `<p>To unlock or post a call, install <a href="https://metamask.io/download/">MetaMask</a> (or another browser wallet), then come back. On a phone, open this page in the MetaMask app's browser.</p><p class="msg">Without a wallet you can still read every call, record and result on this page.</p>`,
+    );
+    return false;
   }
   try {
-    const [addr] = await window.ethereum.request({ method: "eth_requestAccounts" })
-    await toTestnet()
-    S.account = addr
-    window.ethereum.on?.("accountsChanged", () => location.reload())
-    setTimeout(() => warmDecryption().catch(() => {}), 1500) // ready before the first unlock
-    await refreshWallet()
-    renderPost()
-    await refreshVisible()
-    return true
+    const [addr] = await window.ethereum.request({ method: 'eth_requestAccounts' });
+    await toTestnet();
+    S.account = addr;
+    window.ethereum.on?.('accountsChanged', () => location.reload());
+    setTimeout(() => warmDecryption().catch(() => {}), 1500); // ready before the first unlock
+    await refreshWallet();
+    renderPost();
+    await refreshVisible();
+    return true;
   } catch (e) {
-    modal("Could not connect", `<p class="err">${esc(errText(e))}</p>`)
-    return false
+    modal('Could not connect', `<p class="err">${esc(errText(e))}</p>`);
+    return false;
   }
 }
 
 function accountModal() {
-  const owed = S.owed > 0n ? `<p>The contract holds <b>${bnb(formatEther(S.owed))}</b> for you that could not be sent directly. <button class="ghost" id="wdBtn">Collect it</button></p>` : ""
+  const owed =
+    S.owed > 0n
+      ? `<p>The contract holds <b>${bnb(formatEther(S.owed))}</b> for you that could not be sent directly. <button class="ghost" id="wdBtn">Collect it</button></p>`
+      : '';
   modal(
-    S.myName || "Your wallet",
-    `<div class="who" style="margin-bottom:12px">${avatar(S.account, S.myName)}<span class="who-text"><b>${esc(S.myName || "No name yet")}</b><span>${S.account}</span></span></div>
+    S.myName || 'Your wallet',
+    `<div class="who" style="margin-bottom:12px">${avatar(S.account, S.myName)}<span class="who-text"><b>${esc(S.myName || 'No name yet')}</b><span>${S.account}</span></span></div>
     <div class="bill"><span class="sub">Balance (testnet)</span><span>${bnb(formatEther(S.balance ?? 0n))}</span></div>
     ${owed}
-    <p><button class="primary" id="nameBtn">${S.myName ? "Change my name" : "Set my name"}</button> <button class="ghost" id="myCallsBtn">My calls</button> <a class="ghost" href="#caller/${S.account}" id="myRecordBtn">My record</a></p>
-    <p class="msg">Need test BNB? <a href="${FAUCET}">BNB Chain faucet</a> (or the faucet bot in the BNB Chain Telegram).</p>`
-  )
-  $("nameBtn").onclick = editName
-  $("myRecordBtn").onclick = () => ($("modal").hidden = true)
-  $("myCallsBtn").onclick = () => {
-    $("modal").hidden = true
-    S.calls.status = "mine"
-    S.calls.sort = SORTS.mine[0][0]
-    go("#calls")
-  }
-  if ($("wdBtn")) $("wdBtn").onclick = withdraw
+    <p><button class="primary" id="nameBtn">${S.myName ? 'Change my name' : 'Set my name'}</button> <button class="ghost" id="myCallsBtn">My calls</button> <a class="ghost" href="#caller/${S.account}" id="myRecordBtn">My record</a></p>
+    <p class="msg">Need test BNB? <a href="${FAUCET}">BNB Chain faucet</a> (or the faucet bot in the BNB Chain Telegram).</p>`,
+  );
+  $('nameBtn').onclick = editName;
+  $('myRecordBtn').onclick = () => ($('modal').hidden = true);
+  $('myCallsBtn').onclick = () => {
+    $('modal').hidden = true;
+    S.calls.status = 'mine';
+    S.calls.sort = SORTS.mine[0][0];
+    go('#calls');
+  };
+  if ($('wdBtn')) $('wdBtn').onclick = withdraw;
 }
 
 function nameProblem(name) {
-  const b = toBytes(name)
-  if (b.length < 3) return "At least 3 characters."
-  if (b.length > 32) return "Too long (32 bytes at most; a Chinese character takes 3)."
-  for (const x of b) if (!((x >= 0x41 && x <= 0x5a) || (x >= 0x61 && x <= 0x7a) || (x >= 0x30 && x <= 0x39) || x === 0x5f || x === 0x2d || x === 0x2e || x >= 0x80)) return "Only letters, digits, _ - . or non-English characters. No spaces."
-  return null
+  const b = toBytes(name);
+  if (b.length < 3) return 'At least 3 characters.';
+  if (b.length > 32) return 'Too long (32 bytes at most; a Chinese character takes 3).';
+  for (const x of b)
+    if (!(
+      (x >= 0x41 && x <= 0x5a) ||
+      (x >= 0x61 && x <= 0x7a) ||
+      (x >= 0x30 && x <= 0x39) ||
+      x === 0x5f ||
+      x === 0x2d ||
+      x === 0x2e ||
+      x >= 0x80
+    ))
+      return 'Only letters, digits, _ - . or non-English characters. No spaces.';
+  return null;
 }
-const nameKey = (name) => keccak256(toBytes(name).map((x) => (x >= 0x41 && x <= 0x5a ? x + 32 : x)))
+const nameKey = (name) => keccak256(toBytes(name).map((x) => (x >= 0x41 && x <= 0x5a ? x + 32 : x)));
 
 function editName() {
   modal(
-    "Your caller name",
+    'Your caller name',
     `<p class="msg">Shown next to your address and record. One name per wallet; nobody else can take it while you hold it. It is stored on-chain (one small transaction).</p>
     <label class="field"><input id="nameInput" maxlength="32" value="${esc(S.myName)}" placeholder="e.g. MoonLady or 月亮姐" autocomplete="off"></label>
     <div class="msg" id="nameMsg"></div>
-    <button class="primary big" id="nameSave">Save name</button>`
-  )
-  const input = $("nameInput")
-  input.focus()
-  let timer
+    <button class="primary big" id="nameSave">Save name</button>`,
+  );
+  const input = $('nameInput');
+  input.focus();
+  let timer;
   input.oninput = () => {
-    clearTimeout(timer)
-    const v = input.value.trim()
-    const p = nameProblem(v)
-    $("nameMsg").className = p ? "msg bad" : "msg"
-    $("nameMsg").textContent = p || "Checking…"
-    if (p) return
+    clearTimeout(timer);
+    const v = input.value.trim();
+    const p = nameProblem(v);
+    $('nameMsg').className = p ? 'msg bad' : 'msg';
+    $('nameMsg').textContent = p || 'Checking…';
+    if (p) return;
     timer = setTimeout(async () => {
-      const holder = await publicClient.readContract({ address: S.market, abi, functionName: "nameOwner", args: [nameKey(v)] })
-      if (input.value.trim() !== v) return
-      const free = holder === ZERO || same(holder, S.account)
-      $("nameMsg").className = free ? "msg good" : "msg bad"
-      $("nameMsg").textContent = free ? "Available." : "Someone already uses this name."
-    }, 350)
-  }
-  $("nameSave").onclick = async () => {
-    const v = input.value.trim()
-    const p = nameProblem(v)
-    if (p) return ($("nameMsg").className = "msg bad"), ($("nameMsg").textContent = p)
-    const job = progress("Saving your name", ["Confirm in your wallet", "Wait for the block"])
+      const holder = await publicClient.readContract({
+        address: S.market,
+        abi,
+        functionName: 'nameOwner',
+        args: [nameKey(v)],
+      });
+      if (input.value.trim() !== v) return;
+      const free = holder === ZERO || same(holder, S.account);
+      $('nameMsg').className = free ? 'msg good' : 'msg bad';
+      $('nameMsg').textContent = free ? 'Available.' : 'Someone already uses this name.';
+    }, 350);
+  };
+  $('nameSave').onclick = async () => {
+    const v = input.value.trim();
+    const p = nameProblem(v);
+    if (p) return (($('nameMsg').className = 'msg bad'), ($('nameMsg').textContent = p));
+    const job = progress('Saving your name', ['Confirm in your wallet', 'Wait for the block']);
     try {
-      job.step(0)
-      const hash = await write({ functionName: "setName", args: [v] })
-      job.step(1)
-      await waitTx(hash)
-      S.myName = v
-      job.done(`<p class="msg good">Saved. Buyers now see “${esc(v)}”.</p>`)
-      renderWallet()
-      renderPost()
-      setTimeout(refreshVisible, 16000)
+      job.step(0);
+      const hash = await write({ functionName: 'setName', args: [v] });
+      job.step(1);
+      await waitTx(hash);
+      S.myName = v;
+      job.done(`<p class="msg good">Saved. Buyers now see “${esc(v)}”.</p>`);
+      renderWallet();
+      renderPost();
+      setTimeout(refreshVisible, 16000);
     } catch (e) {
-      job.fail(e)
+      job.fail(e);
     }
-  }
+  };
 }
 
 async function withdraw() {
-  const job = progress("Collecting your BNB", ["Confirm in your wallet", "Wait for the block"])
+  const job = progress('Collecting your BNB', ['Confirm in your wallet', 'Wait for the block']);
   try {
-    job.step(0)
-    const hash = await write({ functionName: "withdraw" })
-    job.step(1)
-    await waitTx(hash)
-    job.done(`<p class="msg good">Sent to your wallet.</p>`)
-    await refreshWallet()
+    job.step(0);
+    const hash = await write({ functionName: 'withdraw' });
+    job.step(1);
+    await waitTx(hash);
+    job.done(`<p class="msg good">Sent to your wallet.</p>`);
+    await refreshWallet();
   } catch (e) {
-    job.fail(e)
+    job.fail(e);
   }
 }
 
 // BNB Chain RPCs sometimes report a fee of 0, and a 0-fee transaction is never mined. Suggest at least 0.1 gwei;
 // the wallet shows it and the user can still change it.
-const MIN_FEE = 100_000_000n
+const MIN_FEE = 100_000_000n;
 async function feesOn(client) {
-  const reported = await client.getGasPrice().catch(() => 0n)
-  const fee = reported > MIN_FEE ? reported : MIN_FEE
-  return { maxFeePerGas: fee * 2n, maxPriorityFeePerGas: fee }
+  const reported = await client.getGasPrice().catch(() => 0n);
+  const fee = reported > MIN_FEE ? reported : MIN_FEE;
+  return { maxFeePerGas: fee * 2n, maxPriorityFeePerGas: fee };
 }
 
 // Every Sealed Calls write goes to testnet; switch back first if a trade left the wallet on mainnet.
 async function write(args) {
-  await toTestnet()
-  const wallet = createWalletClient({ account: S.account, chain, transport: custom(window.ethereum) })
-  return wallet.writeContract({ address: S.market, abi, ...(await feesOn(publicClient)), ...args })
+  await toTestnet();
+  const wallet = createWalletClient({ account: S.account, chain, transport: custom(window.ethereum) });
+  return wallet.writeContract({ address: S.market, abi, ...(await feesOn(publicClient)), ...args });
 }
 
 async function waitTx(hash, client = publicClient, explorer = EXPLORER) {
-  const r = await client.waitForTransactionReceipt({ hash, timeout: 300_000 })
-  if (r.status !== "success") throw new Error(`The transaction failed: ${explorer}/tx/${hash}`)
-  return r
+  const r = await client.waitForTransactionReceipt({ hash, timeout: 300_000 });
+  if (r.status !== 'success') throw new Error(`The transaction failed: ${explorer}/tx/${hash}`);
+  return r;
 }
 
 // ---------------------------------------------------------------- trading on Four.meme (mainnet, real BNB)
 
 function tradeModal(c) {
-  const r = c.revealed || S.decrypted.get(c.id)
-  const up = r ? r.up : true
-  const links = `<a class="ghost" href="${fourMemeTokenUrl(c.token)}" target="_blank" rel="noopener">Open on four.meme</a>${c.graduated ? ` <a class="ghost" href="${pancakeSwapUrl(c.token)}" target="_blank" rel="noopener">Swap on PancakeSwap</a>` : ""}`
-  const warning = `<p class="warn"><b>Mainnet, real BNB.</b> This trades on BNB Chain mainnet, not the testnet the calls run on. <b>Use a different wallet</b> from the one that unlocked this call: buyers' addresses are public, so a buy right after unlocking tells anyone watching which way the call goes. To switch, change the account in your wallet: this tab keeps the call you read until you close it.</p>`
+  const r = c.revealed || S.decrypted.get(c.id);
+  const up = r ? r.up : true;
+  const links = `<a class="ghost" href="${fourMemeTokenUrl(c.token)}" target="_blank" rel="noopener">Open on four.meme</a>${c.graduated ? ` <a class="ghost" href="${pancakeSwapUrl(c.token)}" target="_blank" rel="noopener">Swap on PancakeSwap</a>` : ''}`;
+  const warning = `<p class="warn"><b>Mainnet, real BNB.</b> This trades on BNB Chain mainnet, not the testnet the calls run on. <b>Use a different wallet</b> from the one that unlocked this call: buyers' addresses are public, so a buy right after unlocking tells anyone watching which way the call goes. To switch, change the account in your wallet: this tab keeps the call you read until you close it.</p>`;
   // In-app buys only through classic Four.meme's TokenManager2; OpenFour tokens open on four.meme.
-  const inApp = up && !c.graduated && c.quoteSymbol === "BNB" && c.source !== "openfour"
+  const inApp = up && !c.graduated && c.quoteSymbol === 'BNB' && c.source !== 'openfour';
   modal(
     `Trade ${c.asset} on Four.meme`,
     `${warning}
@@ -991,146 +1207,186 @@ function tradeModal(c) {
       <div class="msg" id="tEstimate">Estimating…</div>
       <button class="primary big" id="tBuy">Buy ${esc(c.asset)} on Four.meme</button>
       <p class="msg">Buys on the token's bonding curve through Four.meme's own contract, with at most 5% slippage.</p>`
-        : `<p>${up ? (c.source === "openfour" ? `${esc(c.asset)} was launched through OpenFour; trade it on four.meme.` : c.graduated ? `${esc(c.asset)} has left the bonding curve and trades on PancakeSwap.` : `${esc(c.asset)} is priced in ${esc(c.quoteSymbol)}; trade it on four.meme.`) : `This is a down call. Four.meme has no short selling: holders can sell there.`}</p>`
+        : `<p>${up ? (c.source === 'openfour' ? `${esc(c.asset)} was launched through OpenFour; trade it on four.meme.` : c.graduated ? `${esc(c.asset)} has left the bonding curve and trades on PancakeSwap.` : `${esc(c.asset)} is priced in ${esc(c.quoteSymbol)}; trade it on four.meme.`) : `This is a down call. Four.meme has no short selling: holders can sell there.`}</p>`
     }
-    <p>${links}</p>`
-  )
-  if (!inApp) return
-  let quote = null
+    <p>${links}</p>`,
+  );
+  if (!inApp) return;
+  let quote = null;
   const estimate = async () => {
-    const amount = Number($("tAmount").value)
-    if (!(amount > 0)) return ($("tEstimate").textContent = "Enter an amount.")
+    const amount = Number($('tAmount').value);
+    if (!(amount > 0)) return ($('tEstimate').textContent = 'Enter an amount.');
     try {
-      const funds = parseEther(String(amount))
-      quote = await mainnetClient.readContract({ address: FOURMEME_HELPER3, abi: helperAbi, functionName: "tryBuy", args: [c.token, 0n, funds] })
-      $("tEstimate").textContent = `≈ ${Number(formatEther(quote[2])).toLocaleString("en-US", { maximumFractionDigits: 0 })} ${c.asset} for ${amount} BNB (Four.meme fee ${Number(formatEther(quote[4])).toFixed(5)} BNB)`
+      const funds = parseEther(String(amount));
+      quote = await mainnetClient.readContract({
+        address: FOURMEME_HELPER3,
+        abi: helperAbi,
+        functionName: 'tryBuy',
+        args: [c.token, 0n, funds],
+      });
+      $('tEstimate').textContent =
+        `≈ ${Number(formatEther(quote[2])).toLocaleString('en-US', { maximumFractionDigits: 0 })} ${c.asset} for ${amount} BNB (Four.meme fee ${Number(formatEther(quote[4])).toFixed(5)} BNB)`;
     } catch (e) {
-      quote = null
-      $("tEstimate").textContent = `Could not estimate: ${errText(e)}`
+      quote = null;
+      $('tEstimate').textContent = `Could not estimate: ${errText(e)}`;
     }
-  }
-  $("tAmount").oninput = estimate
-  estimate()
-  $("tBuy").onclick = async () => {
-    if (!quote) return
-    const job = progress(`Buying ${c.asset} on mainnet`, ["Switch your wallet to BNB Chain mainnet", "Confirm the buy in your wallet (real BNB)", "Wait for the block"])
+  };
+  $('tAmount').oninput = estimate;
+  estimate();
+  $('tBuy').onclick = async () => {
+    if (!quote) return;
+    const job = progress(`Buying ${c.asset} on mainnet`, [
+      'Switch your wallet to BNB Chain mainnet',
+      'Confirm the buy in your wallet (real BNB)',
+      'Wait for the block',
+    ]);
     try {
-      job.step(0)
-      await toMainnet()
-      const wallet = createWalletClient({ account: S.account, chain: bsc, transport: custom(window.ethereum) })
-      job.step(1)
+      job.step(0);
+      await toMainnet();
+      const wallet = createWalletClient({ account: S.account, chain: bsc, transport: custom(window.ethereum) });
+      job.step(1);
       const hash = await wallet.writeContract({
         address: quote[0],
         abi: managerAbi,
-        functionName: "buyTokenAMAP",
+        functionName: 'buyTokenAMAP',
         args: [c.token, S.account, quote[7], (quote[2] * 95n) / 100n],
         value: quote[5],
-        ...(await feesOn(mainnetClient))
-      })
-      job.step(2)
-      await waitTx(hash, mainnetClient, MAINNET_EXPLORER)
-      job.done(`<p class="msg good">Bought. <a href="${MAINNET_EXPLORER}/tx/${hash}" target="_blank" rel="noopener">See it on BscScan</a></p>`)
+        ...(await feesOn(mainnetClient)),
+      });
+      job.step(2);
+      await waitTx(hash, mainnetClient, MAINNET_EXPLORER);
+      job.done(
+        `<p class="msg good">Bought. <a href="${MAINNET_EXPLORER}/tx/${hash}" target="_blank" rel="noopener">See it on BscScan</a></p>`,
+      );
     } catch (e) {
-      job.fail(e)
+      job.fail(e);
     }
-  }
+  };
 }
 
 // ---------------------------------------------------------------- FHE
 
-let fhevmPromise = null
+let fhevmPromise = null;
 function getFhevm() {
   fhevmPromise ??= (async () => {
-    const [{ bscTestnet, sepolia }, { createFhevmClient, setFhevmRuntimeConfig }] = await Promise.all([import("@fhevm/sdk/chains"), import("@fhevm/sdk/viem")])
-    setFhevmRuntimeConfig(window.crossOriginIsolated ? {} : { singleThread: true })
-    const sepoliaClient = createPublicClient({ chain: viemSepolia, transport: http(SEPOLIA_RPC) })
-    return createFhevmClient({ publicClient, chain: bscTestnet, options: { keyVerification: { chain: sepolia, client: sepoliaClient } } })
-  })()
-  fhevmPromise.catch(() => (fhevmPromise = null))
-  return fhevmPromise
+    const [{ bscTestnet, sepolia }, { createFhevmClient, setFhevmRuntimeConfig }] = await Promise.all([
+      import('@fhevm/sdk/chains'),
+      import('@fhevm/sdk/viem'),
+    ]);
+    setFhevmRuntimeConfig(window.crossOriginIsolated ? {} : { singleThread: true });
+    const sepoliaClient = createPublicClient({ chain: viemSepolia, transport: http(SEPOLIA_RPC) });
+    return createFhevmClient({
+      publicClient,
+      chain: bscTestnet,
+      options: { keyVerification: { chain: sepolia, client: sepoliaClient } },
+    });
+  })();
+  fhevmPromise.catch(() => (fhevmPromise = null));
+  return fhevmPromise;
 }
 
 // The key this browser receives decrypted values with. Making it takes several seconds, so it starts in the background
 // as soon as a wallet is connected (the page stays responsive), and is ready by the time someone reads a call.
-let transportKeyPromise = null
+let transportKeyPromise = null;
 function warmDecryption() {
-  transportKeyPromise ??= getFhevm().then((f) => f.generateTransportKeyPair())
-  transportKeyPromise.catch(() => (transportKeyPromise = null))
-  return transportKeyPromise
+  transportKeyPromise ??= getFhevm().then((f) => f.generateTransportKeyPair());
+  transportKeyPromise.catch(() => (transportKeyPromise = null));
+  return transportKeyPromise;
 }
 
-let permit = null
+let permit = null;
 async function getPermit(f) {
-  if (permit && same(permit.account, S.account) && permit.until > now() + 60) return permit
-  await toTestnet()
-  const signer = createWalletClient({ account: S.account, chain, transport: custom(window.ethereum) })
-  const transportKeyPair = await warmDecryption()
-  const startTimestamp = Math.floor(now())
-  const signedPermit = await f.signDecryptionPermit({ contractAddresses: [S.market], startTimestamp, durationSeconds: 86400, signerAddress: S.account, signer, transportKeyPair })
-  permit = { account: S.account, until: startTimestamp + 86400, transportKeyPair, signedPermit }
-  return permit
+  if (permit && same(permit.account, S.account) && permit.until > now() + 60) return permit;
+  await toTestnet();
+  const signer = createWalletClient({ account: S.account, chain, transport: custom(window.ethereum) });
+  const transportKeyPair = await warmDecryption();
+  const startTimestamp = Math.floor(now());
+  const signedPermit = await f.signDecryptionPermit({
+    contractAddresses: [S.market],
+    startTimestamp,
+    durationSeconds: 86400,
+    signerAddress: S.account,
+    signer,
+    transportKeyPair,
+  });
+  permit = { account: S.account, until: startTimestamp + 86400, transportKeyPair, signedPermit };
+  return permit;
 }
 
 async function decryptCall(c, job, base) {
-  job.step(base, "First time only: loads the decryption library and makes a key for this browser, a few seconds.")
-  const f = await getFhevm()
-  await warmDecryption()
-  const signed = permit && same(permit.account, S.account) && permit.until > now() + 60
-  job.step(base + 1, signed ? "Already signed in this session." : "Your wallet asks now. Free: it proves to Zama's key holders that this wallet may read the call. No transaction.")
-  const p = await getPermit(f)
-  job.step(base + 2, "About 5 seconds: Zama's key holders send the call to this browser, encrypted for its key.")
+  job.step(base, 'First time only: loads the decryption library and makes a key for this browser, a few seconds.');
+  const f = await getFhevm();
+  await warmDecryption();
+  const signed = permit && same(permit.account, S.account) && permit.until > now() + 60;
+  job.step(
+    base + 1,
+    signed
+      ? 'Already signed in this session.'
+      : "Your wallet asks now. Free: it proves to Zama's key holders that this wallet may read the call. No transaction.",
+  );
+  const p = await getPermit(f);
+  job.step(base + 2, "About 5 seconds: Zama's key holders send the call to this browser, encrypted for its key.");
   // Both values in one request.
-  const [upV, moveV] = await f.decryptValues({ encryptedValues: [c.handles.up, c.handles.moveBps], contractAddress: S.market, transportKeyPair: p.transportKeyPair, signedPermit: p.signedPermit })
-  const up = Boolean(upV.value)
-  const moveBps = Number(moveV.value)
-  S.decrypted.set(c.id, { up, moveBps })
-  rememberRead()
-  return { up, moveBps }
+  const [upV, moveV] = await f.decryptValues({
+    encryptedValues: [c.handles.up, c.handles.moveBps],
+    contractAddress: S.market,
+    transportKeyPair: p.transportKeyPair,
+    signedPermit: p.signedPermit,
+  });
+  const up = Boolean(upV.value);
+  const moveBps = Number(moveV.value);
+  S.decrypted.set(c.id, { up, moveBps });
+  rememberRead();
+  return { up, moveBps };
 }
 
 function followHtml(c, r) {
-  const t = targetOf(c, r.up, r.moveBps)
-  const sign = r.up ? "≥" : "≤"
-  return `<div class="open-call ${r.up ? "up" : "down"}" style="margin-top:8px">
-    <div class="dir">${r.up ? "▲ UP" : "▼ DOWN"} AT LEAST ${pctMove(r.moveBps)}</div>
-    <div class="target">${t ? `${t.estimated ? "≈ " : ""}${sign} ${priceText(t.price, c.quoteSymbol)}` : "target set at the start price"}</div>
-    <p>Right if ${esc(c.asset)} is ${r.up ? "at or above" : "at or below"} the target at the end, ${when(c.expiry)}.${t?.estimated ? " Estimated from the latest price; fixed by the first relayed price after posting." : ""}</p>
+  const t = targetOf(c, r.up, r.moveBps);
+  const sign = r.up ? '≥' : '≤';
+  return `<div class="open-call ${r.up ? 'up' : 'down'}" style="margin-top:8px">
+    <div class="dir">${r.up ? '▲ UP' : '▼ DOWN'} AT LEAST ${pctMove(r.moveBps)}</div>
+    <div class="target">${t ? `${t.estimated ? '≈ ' : ''}${sign} ${priceText(t.price, c.quoteSymbol)}` : 'target set at the start price'}</div>
+    <p>Right if ${esc(c.asset)} is ${r.up ? 'at or above' : 'at or below'} the target at the end, ${when(c.expiry)}.${t?.estimated ? ' Estimated from the latest price; fixed by the first relayed price after posting.' : ''}</p>
   </div>
-  <button class="primary" id="followTrade">Trade it on Four.meme</button>`
+  <button class="primary" id="followTrade">Trade it on Four.meme</button>`;
 }
 
 function rerenderCurrent() {
-  const tab = currentTab()
-  if (tab === "calls") renderCalls()
-  if (tab === "caller") renderProfile()
-  if (tab === "call") renderSingle()
+  const tab = currentTab();
+  if (tab === 'calls') renderCalls();
+  if (tab === 'caller') renderProfile();
+  if (tab === 'call') renderSingle();
 }
 
 async function reveal(id) {
-  const c = findCall(id)
-  const job = progress("Reading the call", ["Prepare decryption", "Sign a free message in your wallet", "Decrypt in this browser"])
+  const c = findCall(id);
+  const job = progress('Reading the call', [
+    'Prepare decryption',
+    'Sign a free message in your wallet',
+    'Decrypt in this browser',
+  ]);
   try {
-    const r = await decryptCall(c, job, 0)
-    job.done(followHtml(c, r))
-    $("followTrade").onclick = () => tradeModal(c)
-    rerenderCurrent()
+    const r = await decryptCall(c, job, 0);
+    job.done(followHtml(c, r));
+    $('followTrade').onclick = () => tradeModal(c);
+    rerenderCurrent();
   } catch (e) {
-    job.fail(e)
+    job.fail(e);
   }
 }
 
 async function unlock(id) {
-  if (!S.account && !(await connect())) return
-  const c = findCall(id)
-  if (!c) return
-  const rec = c.callerRecord || {}
-  if (S.balance == null) await refreshWallet()
-  const balance = S.balance ?? 0n
-  const price = BigInt(c.priceWei)
-  const tooLittle = balance < price + parseEther("0.0002")
+  if (!S.account && !(await connect())) return;
+  const c = findCall(id);
+  if (!c) return;
+  const rec = c.callerRecord || {};
+  if (S.balance == null) await refreshWallet();
+  const balance = S.balance ?? 0n;
+  const price = BigInt(c.priceWei);
+  const tooLittle = balance < price + parseEther('0.0002');
   modal(
-    "Unlock this call",
-    `<div class="who">${avatar(c.caller, c.callerName)}<span class="who-text"><b>${esc(c.callerName || short(c.caller))}</b><span>${rec.right ?? 0} right · ${rec.wrong ?? 0} wrong${rec.settled ? ` · ${rightRate(rec)} right` : ""}</span></span></div>
+    'Unlock this call',
+    `<div class="who">${avatar(c.caller, c.callerName)}<span class="who-text"><b>${esc(c.callerName || short(c.caller))}</b><span>${rec.right ?? 0} right · ${rec.wrong ?? 0} wrong${rec.settled ? ` · ${rightRate(rec)} right` : ''}</span></span></div>
     <div class="bill">
       <span>${esc(c.asset)} call, ends ${when(c.expiry)}</span><span></span>
       <span class="sub">You pay</span><span class="total">${bnb(c.price)}</span>
@@ -1142,135 +1398,185 @@ async function unlock(id) {
       <li><b>If it is:</b> the caller keeps it (10% goes to the platform).</li>
       <li>After paying, you sign one free message to read it. No second payment.</li>
     </ul>
-    ${tooLittle ? `<p class="msg bad">This wallet has ${bnb(formatEther(balance))}. Get test BNB from the <a href="${FAUCET}">faucet</a> first.</p>` : ""}
-    <button class="primary big" id="payBtn" ${tooLittle ? "disabled" : ""}>Pay ${bnb(c.price)} and unlock</button>`
-  )
-  $("payBtn").onclick = async () => {
-    const job = progress("Unlocking the call", [`Pay ${bnb(c.price)} (confirm in your wallet)`, "Wait for the block", "Prepare decryption", "Sign a free message in your wallet", "Decrypt in this browser"])
-    warmDecryption() // in parallel with the payment
+    ${tooLittle ? `<p class="msg bad">This wallet has ${bnb(formatEther(balance))}. Get test BNB from the <a href="${FAUCET}">faucet</a> first.</p>` : ''}
+    <button class="primary big" id="payBtn" ${tooLittle ? 'disabled' : ''}>Pay ${bnb(c.price)} and unlock</button>`,
+  );
+  $('payBtn').onclick = async () => {
+    const job = progress('Unlocking the call', [
+      `Pay ${bnb(c.price)} (confirm in your wallet)`,
+      'Wait for the block',
+      'Prepare decryption',
+      'Sign a free message in your wallet',
+      'Decrypt in this browser',
+    ]);
+    warmDecryption(); // in parallel with the payment
     try {
-      job.step(0)
-      const hash = await write({ functionName: "buy", args: [BigInt(id)], value: price })
-      job.step(1)
-      await waitTx(hash)
-      S.bought.add(id)
-      const r = await decryptCall(c, job, 2)
-      job.done(followHtml(c, r))
-      $("followTrade").onclick = () => tradeModal(c)
-      rerenderCurrent()
-      await refreshWallet()
+      job.step(0);
+      const hash = await write({ functionName: 'buy', args: [BigInt(id)], value: price });
+      job.step(1);
+      await waitTx(hash);
+      S.bought.add(id);
+      const r = await decryptCall(c, job, 2);
+      job.done(followHtml(c, r));
+      $('followTrade').onclick = () => tradeModal(c);
+      rerenderCurrent();
+      await refreshWallet();
     } catch (e) {
-      job.fail(e)
-      rerenderCurrent()
+      job.fail(e);
+      rerenderCurrent();
     }
-  }
+  };
 }
 
 async function post() {
-  const t = S.form.token
-  if (!t) return
-  const moveBps = Math.round(formMove() * 100)
-  const priceNum = formPrice()
-  if (!(moveBps >= 1 && moveBps <= 65000)) return modal("Check the move", `<p>Use a move between 0.01% and 650%. Anything under 1% counts as 1%.</p>`)
-  if (!(priceNum > 0)) return modal("Check the price", `<p>The price must be above 0.</p>`)
-  const price = parseEther(String(priceNum))
-  const minBond = parseEther(String(MIN_BOND_BNB))
-  const bond = price > minBond ? price : minBond
-  const shownTotal = bond + parseEther(String(POST_FEE_BNB))
-  const job = progress("Posting your call", ["Check the rules", "Load encryption (first time only)", "Encrypt your call in this browser", `Send it with ${bnb(formatEther(shownTotal))}: bond + posting fee (confirm in your wallet)`, "Wait for the block"])
+  const t = S.form.token;
+  if (!t) return;
+  const moveBps = Math.round(formMove() * 100);
+  const priceNum = formPrice();
+  if (!(moveBps >= 1 && moveBps <= 65000))
+    return modal('Check the move', `<p>Use a move between 0.01% and 650%. Anything under 1% counts as 1%.</p>`);
+  if (!(priceNum > 0)) return modal('Check the price', `<p>The price must be above 0.</p>`);
+  const price = parseEther(String(priceNum));
+  const minBond = parseEther(String(MIN_BOND_BNB));
+  const bond = price > minBond ? price : minBond;
+  const shownTotal = bond + parseEther(String(POST_FEE_BNB));
+  const job = progress('Posting your call', [
+    'Check the rules',
+    'Load encryption (first time only)',
+    'Encrypt your call in this browser',
+    `Send it with ${bnb(formatEther(shownTotal))}: bond + posting fee (confirm in your wallet)`,
+    'Wait for the block',
+  ]);
   try {
-    job.step(0)
-    const total = bond + (await publicClient.readContract({ address: S.market, abi, functionName: "postFee" }))
-    const until = await publicClient.readContract({ address: S.market, abi, functionName: "runningUntil", args: [S.account, t.token] })
-    if (Number(until) > now()) throw new Error(`You already have a running ${t.symbol} call until ${when(Number(until))}. One at a time per token.`)
-    if ((S.balance ?? 0n) < total + parseEther("0.0003")) throw new Error(`This wallet needs ${bnb(formatEther(total))} plus a small network fee. Get test BNB from ${FAUCET}`)
-    job.step(1)
-    const f = await getFhevm()
-    job.step(2, "10 to 40 seconds. Only the encrypted value and a proof leave this browser.")
-    const t0 = performance.now()
-    const { encryptedValues, inputProof } = await f.encryptValues({ values: [{ type: "bool", value: S.form.up }, { type: "uint16", value: moveBps }], contractAddress: S.market, userAddress: S.account })
-    job.note(`Encrypted in ${((performance.now() - t0) / 1000).toFixed(1)} s.`)
-    const h = (v) => (typeof v === "string" ? v : v.bytes32Hex ?? v.handle)
-    const block = await publicClient.getBlock()
-    const expiry = block.timestamp + BigInt(S.form.hours * 3600) + 180n
-    job.step(3)
-    const hash = await write({ functionName: "post", args: [t.token, expiry, price, h(encryptedValues[0]), h(encryptedValues[1]), inputProof], value: total })
-    job.step(4)
-    const receipt = await waitTx(hash)
-    const id = Number(parseEventLogs({ abi, logs: receipt.logs, eventName: "Posted" })[0].args.id)
-    const posted = { id, caller: S.account, callerName: S.myName, asset: t.symbol, status: "Open", expiry: Number(expiry), price: priceNum }
+    job.step(0);
+    const total = bond + (await publicClient.readContract({ address: S.market, abi, functionName: 'postFee' }));
+    const until = await publicClient.readContract({
+      address: S.market,
+      abi,
+      functionName: 'runningUntil',
+      args: [S.account, t.token],
+    });
+    if (Number(until) > now())
+      throw new Error(
+        `You already have a running ${t.symbol} call until ${when(Number(until))}. One at a time per token.`,
+      );
+    if ((S.balance ?? 0n) < total + parseEther('0.0003'))
+      throw new Error(
+        `This wallet needs ${bnb(formatEther(total))} plus a small network fee. Get test BNB from ${FAUCET}`,
+      );
+    job.step(1);
+    const f = await getFhevm();
+    job.step(2, '10 to 40 seconds. Only the encrypted value and a proof leave this browser.');
+    const t0 = performance.now();
+    const { encryptedValues, inputProof } = await f.encryptValues({
+      values: [
+        { type: 'bool', value: S.form.up },
+        { type: 'uint16', value: moveBps },
+      ],
+      contractAddress: S.market,
+      userAddress: S.account,
+    });
+    job.note(`Encrypted in ${((performance.now() - t0) / 1000).toFixed(1)} s.`);
+    const h = (v) => (typeof v === 'string' ? v : (v.bytes32Hex ?? v.handle));
+    const block = await publicClient.getBlock();
+    const expiry = block.timestamp + BigInt(S.form.hours * 3600) + 180n;
+    job.step(3);
+    const hash = await write({
+      functionName: 'post',
+      args: [t.token, expiry, price, h(encryptedValues[0]), h(encryptedValues[1]), inputProof],
+      value: total,
+    });
+    job.step(4);
+    const receipt = await waitTx(hash);
+    const id = Number(parseEventLogs({ abi, logs: receipt.logs, eventName: 'Posted' })[0].args.id);
+    const posted = {
+      id,
+      caller: S.account,
+      callerName: S.myName,
+      asset: t.symbol,
+      status: 'Open',
+      expiry: Number(expiry),
+      price: priceNum,
+    };
     job.done(`<p class="msg good">Posted. It is live now; the start price is the next relayed price.</p>
       <p class="msg">Share the link so people can unlock it. It shows the token, your record, the price and the end time; your direction and target stay sealed.</p>
-      <div class="row"><button class="primary" id="shareMine">Share my call</button><button class="ghost" id="seeMine">See my call</button></div>`)
-    $("shareMine").onclick = () => shareCall(posted)
-    $("seeMine").onclick = () => {
-      $("modal").hidden = true
-      go(`#call/${id}`)
-    }
-    await refreshWallet()
-    setTimeout(refreshVisible, 16000)
+      <div class="row"><button class="primary" id="shareMine">Share my call</button><button class="ghost" id="seeMine">See my call</button></div>`);
+    $('shareMine').onclick = () => shareCall(posted);
+    $('seeMine').onclick = () => {
+      $('modal').hidden = true;
+      go(`#call/${id}`);
+    };
+    await refreshWallet();
+    setTimeout(refreshVisible, 16000);
   } catch (e) {
-    job.fail(e)
+    job.fail(e);
   }
 }
 
 // ---------------------------------------------------------------- routing and start
 
 function currentTab() {
-  const h = location.hash.replace("#", "")
-  if (h.startsWith("caller/")) return "caller"
-  if (/^call\/\d+$/.test(h)) return "call"
-  return ["calls", "callers", "post", "how"].includes(h) ? h : "calls"
+  const h = location.hash.replace('#', '');
+  if (h.startsWith('caller/')) return 'caller';
+  if (/^call\/\d+$/.test(h)) return 'call';
+  return ['calls', 'callers', 'post', 'how'].includes(h) ? h : 'calls';
 }
 
 function go(hash) {
-  if (location.hash === hash) route()
-  else location.hash = hash
+  if (location.hash === hash) route();
+  else location.hash = hash;
 }
 
 async function route() {
-  const tab = currentTab()
-  for (const v of document.querySelectorAll(".view")) v.hidden = v.id !== `view-${tab}`
-  for (const a of document.querySelectorAll("[data-tab]")) a.classList.toggle("on", a.dataset.tab === tab || (tab === "caller" && a.dataset.tab === "callers") || (tab === "call" && a.dataset.tab === "calls"))
-  window.scrollTo({ top: 0 })
+  const tab = currentTab();
+  for (const v of document.querySelectorAll('.view')) v.hidden = v.id !== `view-${tab}`;
+  for (const a of document.querySelectorAll('[data-tab]'))
+    a.classList.toggle(
+      'on',
+      a.dataset.tab === tab ||
+        (tab === 'caller' && a.dataset.tab === 'callers') ||
+        (tab === 'call' && a.dataset.tab === 'calls'),
+    );
+  window.scrollTo({ top: 0 });
   try {
-    if (tab === "calls") await loadCalls()
-    if (tab === "callers") await loadCallers()
-    if (tab === "call") {
-      const id = Number(location.hash.slice("#call/".length))
-      if (S.single.id !== id) Object.assign(S.single, { id, call: null })
-      await loadSingle()
+    if (tab === 'calls') await loadCalls();
+    if (tab === 'callers') await loadCallers();
+    if (tab === 'call') {
+      const id = Number(location.hash.slice('#call/'.length));
+      if (S.single.id !== id) Object.assign(S.single, { id, call: null });
+      await loadSingle();
     }
-    if (tab === "caller") {
-      const addr = location.hash.slice("#caller/".length)
-      if (!same(S.profile.address, addr)) Object.assign(S.profile, { address: addr, status: "open", items: [], total: 0, info: null, streak: [] })
-      await loadProfile()
-      if (!S.profile.total && S.profile.status === "open") {
-        S.profile.status = "ended"
-        await loadProfile()
+    if (tab === 'caller') {
+      const addr = location.hash.slice('#caller/'.length);
+      if (!same(S.profile.address, addr))
+        Object.assign(S.profile, { address: addr, status: 'open', items: [], total: 0, info: null, streak: [] });
+      await loadProfile();
+      if (!S.profile.total && S.profile.status === 'open') {
+        S.profile.status = 'ended';
+        await loadProfile();
       }
     }
   } catch (e) {
-    const target = { calls: "callsGrid", callers: "callersList", caller: "profileGrid", call: "callView" }[tab]
-    if (target) $(target).innerHTML = `<p class="empty err">${esc(e.message)}</p>`
+    const target = { calls: 'callsGrid', callers: 'callersList', caller: 'profileGrid', call: 'callView' }[tab];
+    if (target) $(target).innerHTML = `<p class="empty err">${esc(e.message)}</p>`;
   }
 }
 
 // A shared link (/c/12) opens that call in the app.
-const sharedPath = location.pathname.match(/^\/c\/(\d+)\/?$/)
-if (sharedPath) history.replaceState(null, "", `/#call/${sharedPath[1]}`)
-$("walletBtn").onclick = () => (S.account ? accountModal() : connect())
-renderWallet()
-window.addEventListener("hashchange", route)
-wireForm()
-wireLists()
-await loadSummary().catch((e) => ($("callsGrid").innerHTML = `<p class="empty err">${esc(e.message)}</p>`))
-await route()
+const sharedPath = location.pathname.match(/^\/c\/(\d+)\/?$/);
+if (sharedPath) history.replaceState(null, '', `/#call/${sharedPath[1]}`);
+$('walletBtn').onclick = () => (S.account ? accountModal() : connect());
+renderWallet();
+window.addEventListener('hashchange', route);
+wireForm();
+wireLists();
+await loadSummary().catch((e) => ($('callsGrid').innerHTML = `<p class="empty err">${esc(e.message)}</p>`));
+await route();
 // With nothing open, start on ended calls so a first visit sees results instead of an empty list.
-if (currentTab() === "calls" && S.calls.status === "open" && !S.calls.total) {
-  S.calls.status = "ended"
-  S.calls.sort = "recent"
-  await loadCalls()
+if (currentTab() === 'calls' && S.calls.status === 'open' && !S.calls.total) {
+  S.calls.status = 'ended';
+  S.calls.sort = 'recent';
+  await loadCalls();
 }
-setInterval(refreshVisible, 15000)
-setInterval(() => currentTab() === "calls" && renderCalls(), 60000)
+setInterval(refreshVisible, 15000);
+setInterval(() => currentTab() === 'calls' && renderCalls(), 60000);

@@ -23,3 +23,8 @@ coverage.json
 package-lock.json
 pnpm-lock.yaml
 yarn.lock
+
+# build outputs and deployment records
+dist-next
+ignition/deployments
+scripts/*-state-*.json

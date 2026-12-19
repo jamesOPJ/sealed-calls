@@ -2,32 +2,49 @@
 
 **Follow memecoin calls. Pay only when they are right.**
 
-In a Telegram call group you pay first, the losing calls get deleted, and the screenshots only show winners. Sealed Calls puts the call itself on BNB Chain, encrypted. Buyers pay a small BNB price to read a call on a [Four.meme](https://four.meme) token. When the call ends, the contract compares it with the token's price **without decrypting it**, using Zama FHE. If the token is not at the target, every buyer gets their BNB back and, if anyone bought it, the caller's bond is burned. Then the call is published, so anyone can check the verdict and the caller's record.
+In a paid Telegram call group you pay first, the losing calls get deleted, and the screenshots only show winners ("Losing alpha drops are usually ignored or deleted", [Protos, 2024](https://protos.com/crypto-traders-down-bad-thanks-to-alpha-groups-that-cost-1000/)).
 
-Live demo: https://sealed-calls.kubrai.xyz (calls on BNB Chain testnet; token prices from BNB Chain mainnet)
+Sealed Calls puts the call itself on BNB Chain, encrypted. A caller posts "up at least 25% by tonight" on a [Four.meme](https://four.meme) token; only buyers can read it, for a small BNB price. When it ends, the contract judges the call against the token's price **without decrypting it** (Zama FHE). If it is wrong, every buyer gets their BNB back automatically. Then the call is published, so anyone can check the verdict and the caller's whole record.
 
-| Contract (BNB Chain testnet) | Address |
-|---|---|
-| SealedCalls | [`0xc5a26D0AC645c71174d0dCbF1195ff8d9c2f0a2a`](https://testnet.bscscan.com/address/0xc5a26D0AC645c71174d0dCbF1195ff8d9c2f0a2a) |
+Until now a call was either public (checkable, but people who did not pay trade on it first) or private (sellable, but the record is screenshots). Encrypted on-chain, it can be both: private while it is for sale, checkable for ever after.
+
+Live demo: https://sealed-calls.kubrai.xyz (calls on BNB Chain testnet; token prices from BNB Chain mainnet). Every call has a page that shows who can read it and every transaction it went through, for example [a settled call](https://sealed-calls.kubrai.xyz/c/0).
+
+| Contract (BNB Chain testnet)                    | Address                                                                                                                        |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| SealedCalls                                     | [`0xc5a26D0AC645c71174d0dCbF1195ff8d9c2f0a2a`](https://testnet.bscscan.com/address/0xc5a26D0AC645c71174d0dCbF1195ff8d9c2f0a2a) |
 | PriceBook (relayed Four.meme prices, any token) | [`0x2069800F1AE20E4cba1f06cb7b6d168067fA76b8`](https://testnet.bscscan.com/address/0x2069800F1AE20E4cba1f06cb7b6d168067fA76b8) |
 
-Both are verified on Sourcify ([SealedCalls](https://sourcify.dev/server/repo-ui/97/0xc5a26D0AC645c71174d0dCbF1195ff8d9c2f0a2a), [PriceBook](https://sourcify.dev/server/repo-ui/97/0x2069800F1AE20E4cba1f06cb7b6d168067fA76b8)). The price relay is `0x4c8E…D865`, the 10% fee goes to `0xCF9E…66dc`; neither is the deployer.
+Both are verified on Sourcify ([SealedCalls](https://sourcify.dev/server/repo-ui/97/0xc5a26D0AC645c71174d0dCbF1195ff8d9c2f0a2a), [PriceBook](https://sourcify.dev/server/repo-ui/97/0x2069800F1AE20E4cba1f06cb7b6d168067fA76b8)). The price relay is `0x4c8E…D865` and the fees go to `0xCF9E…66dc`. Neither is the deployer, but all three are the author's wallets: see _What you trust_.
 
-## Why people pay for calls instead of copy trading
+**Team.** One developer: jamesOPJ (GitHub [jamesOPJ](https://github.com/jamesOPJ), X [@OpjJames](https://x.com/OpjJames)).
 
-Copy trading follows a trader inside one exchange, on the tokens that exchange lists, and the trader has to show the platform every position. Memecoin calls live elsewhere: a Four.meme token can be minutes old, trade only on its bonding curve, and never reach a big exchange. So people buy calls, mostly in Telegram groups, where the record is screenshots and you pay first.
+## What it means for Four.meme and BNB Chain
 
-Sealed Calls keeps what makes calls work (the caller sells information and keeps their positions private; buyers trade where and how they want) and fixes what does not: the record cannot be edited, a wrong call costs the buyer nothing, and the call cannot be read by anyone who did not pay until it is over.
+- **For Four.meme:** every unlocked up call ends at a buy button on Four.meme's own contracts (classic tokens) or on four.meme (OpenFour tokens). Calls bring buyers to the token while it is still on its curve.
+- **For buyers:** a research layer for tokens that are minutes old and on no exchange, with a record nobody can edit and a refund when the caller is wrong.
+- **For BNB Chain:** the calls, payments, refunds and records are BNB Chain transactions, and the market is paid in BNB.
+- **Any Four.meme token:** both classic tokens (TokenManager2) and tokens launched through [OpenFour](https://github.com/four-meme-community/openfour-docs). Paste an address and call it; there is nothing to list first.
+
+## Before Sealed Calls
+
+| Earlier approach                                                                                      | What it does                                                                                               | What is different here                                                                                                                                                                            |
+| ----------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Paid Telegram call groups                                                                             | Pay a subscription, read calls in a chat                                                                   | The record is on-chain and complete; a wrong call is refunded; one call at a time, not a subscription                                                                                             |
+| [GMGN](https://gmgn.ai) and copy trading                                                              | Follow a wallet's trades as they happen                                                                    | Followers see trades only after they hit the chain, and the trader's wallet is public; here the caller sells a prediction before it plays out and keeps their wallet out of it                    |
+| Numerai's Erasure Quant / Erasure Bay (2019–2020)                                                     | Sellers stake and commit predictions; buyers can burn ("grief") the seller's stake at a cost               | Erasure needs the seller to reveal and buyers to judge; here the contract judges the encrypted call itself and publishes it, and a wrong call refunds the buyer instead of a fight over the stake |
+| [Ocean Predictoor](https://oasis.net/blog/oasis-ocean-predictoor-data-farming) (2023, Oasis Sapphire) | Predictors stake on up/down for major pairs; subscribers pay for the aggregate                             | Aggregated, major pairs, stakes shared between predictors; here one named caller, one call, any memecoin, and the buyer is refunded                                                               |
+| [Insider Streams](https://chain.link/hack-26/projects/insider-streams) (Chainlink hackathon 2026)     | Auctions private prediction-market information; the auction state and a seller reputation score are public | Here the call itself stays encrypted on-chain, the payment is what grants access, and the contract judges the call, refunds buyers when it is wrong and publishes it                              |
 
 ## How it works
 
 1. **Post.** The caller picks a Four.meme token, up or down, a minimum move and an end time (1 hour to 30 days), and a price in BNB. Direction and move are encrypted in the browser with Zama's FHE library, with one input proof. A move under 1% is raised to 1% inside the encryption (`FHE.max`). The caller locks a bond in BNB, max(price, 0.002), and pays a 0.0005 BNB posting fee. Callers can set a unique display name.
-2. **Unlock.** A buyer pays the price. In the same transaction the contract grants that address access to the two ciphertexts (`FHE.allow`). The buyer signs a free permit, decrypts the call in the browser, and gets a button to trade the token on Four.meme (see *Trading*).
+2. **Unlock.** A buyer pays the price. In the same transaction the contract adds that address to the access list of the two ciphertexts (`FHE.allow`). The buyer signs a free permit, decrypts the call in the browser, and gets a button to trade the token (see _Trading_).
 3. **End.** The call is judged on two prices: the first relayed price after it was posted (start) and the first after it ended (end). Anyone can settle; the contract checks that the two rounds are exactly those, computes `right = select(up, moveBps <= upMove, moveBps <= downMove)` on the ciphertext, and makes the result and the call itself publicly decryptable.
 4. **Publish and pay.** The decrypted result and call come back with the Zama KMS signatures; `finalize` verifies all three values with one `FHE.checkSignatures` and stores the call in the clear. A proof for the result alone is refused, so no call settles without being published.
    - Right: the caller gets the bond back plus what buyers paid, minus 10%.
-   - Wrong: every buyer is refunded in full (anyone can trigger it). If anyone bought it, the bond goes to the burn address; if nobody did, nobody was misled and the bond goes back to the caller. Either way it counts as wrong. Nobody profits from a wrong call: not the buyers (that would make it a bet), not the platform.
-   - The posting fee goes to the treasury once the call is judged, right or wrong, so building a record always costs something; it is returned on a void.
+   - Wrong: every buyer is refunded in full (anyone can trigger it). If anyone bought it, the bond goes to the burn address; if nobody did, nobody was misled and the bond goes back to the caller. Either way it counts as wrong.
+   - Nobody gains from a call being wrong: buyers only get their own BNB back (so it is not a bet), and the platform's 0.0005 BNB posting fee is the same whether the call is right or wrong. The fee makes every call in a record cost something; it is returned on a void.
    - No price within 2 hours of posting or of the end: the call is void, everyone is refunded, it does not count, and it is published too.
    - Payments are pushed with a gas cap. A contract that rejects BNB cannot block settlement or anyone else's refund: its payment waits in `owed` for `withdraw()`.
 
@@ -35,63 +52,105 @@ A keeper (`scripts/keeper.mjs`) settles, finalizes and refunds; it only calls pu
 
 **Sharing.** Every call has its own link (`/c/<id>`), offered right after posting and on every card. The link preview in Telegram, X or LINE shows the token, the caller's record, the price and the end time, with the direction and target marked sealed; after settlement it shows the published call and the result.
 
+## Check it yourself
+
+Every call page (`/c/<id>`) has a panel, built from the chain:
+
+- **Who can read it:** every address on Zama's access list for its two ciphertexts, read from the ACL's `Allowed` events, with the transaction that added it: the contract, the caller, each buyer, and anyone a reader added (see _What still leaks_). Decryption delegations for this market are listed too.
+- **Ask the access list:** type any address and the page asks the ACL on BNB Chain whether it may decrypt the call. No wallet needed.
+- **Decrypt a settled call yourself:** the page asks Zama's key holders for the public decryption in your browser and compares it with the call the contract stored.
+- **Receipts:** post, start price (with its mainnet block), each unlock, end price (with its mainnet block), settle, publish, refunds, and the arithmetic of the verdict.
+
 ## Where prices come from (the one trusted part)
 
 Four.meme runs on BNB Chain mainnet. Zama's protocol on BNB Chain runs on testnet only for now, so the contract cannot read mainnet directly. A price relay (`scripts/relay.mjs`) copies a token's mainnet price into one `PriceBook` contract on testnet, keyed by the token's mainnet address:
 
-- **Source.** Four.meme's own helper contract (`getTokenInfo`): the bonding-curve price while the token is on the curve; once it has graduated, the deepest PancakeSwap pool against its quote currency (V2 pair or V3 pool). Prices are in the token's quote currency: BNB for most tokens, USDT for some.
+- **Source.** Four.meme's own contracts. Classic tokens: Four.meme's helper (`getTokenInfo`), the bonding-curve price. OpenFour tokens: OpenFour Tools (`getCurveLiquiditySnapshot`) while on their curve. Once a token has left its curve: the deepest PancakeSwap V2 or V3 pool against its quote currency, chosen at the first read. Prices are in the token's quote currency: BNB for most tokens, USDT for some.
 - **Checkable.** Every round stores the mainnet block it was read at (`sourceBlockOf`). Anyone can re-read that block and compare.
-- **Two prices per call, by a fixed rule.** A call is judged on the first price after it was posted and the first after it ended, so the relay pushes exactly then: within one loop (about 15 seconds) of a post and of an end. It has no other trigger, so it does not pick the moment that decides a call. All tokens due in a loop go in one transaction, read at one mainnet block.
-- **Any token, nothing to add first.** A caller can call any token address. The relay prices it only if Four.meme's helper on mainnet knows it; a token it never prices has no rounds, and its calls are voided and refunded after 2 hours. Tokens without a running call cost nothing.
+- **Two prices per call.** A call is judged on the first price after it was posted and the first after it ended, so the relay pushes exactly then: within one loop (about 15 seconds) of a post and of an end. All tokens due in a loop go in one transaction, read at one mainnet block. This timing is the relay program's rule; the contract only checks that the two rounds are the first after the post and after the end, within 2 hours.
+- **Any token, nothing to add first.** A caller can call any token address. The relay prices it only if it is a Four.meme token on mainnet; a token it never prices has no rounds, and its calls are voided and refunded after 2 hours. Tokens without a running call cost nothing.
 
-What you trust: that the relay copies honestly and keeps running. If it stops, calls void after 2 hours and everyone is refunded. It cannot read any call or touch any money.
+What you trust: that the relay copies honestly, pushes when its rule says, and keeps running. A dishonest relay could push a wrong price or wait up to 2 hours for a better moment. If it stops, calls void after 2 hours and everyone is refunded. It cannot read any call or touch any money.
 
 ## Rules that keep the record honest
 
-| Rule | Stops |
-|---|---|
-| Every call counts, sold or not; the contract keeps the score (`recordOf`) | Showing only the winners |
-| A posting fee on every call; the bond of a sold wrong call is burned | Spamming calls to find lucky streaks; selling calls you do not stand behind |
-| The ranking takes out luck: when a token moved as far as the target (checked against the real start and end prices), a coin picks the right direction half the time, so callers rank by how many more calls they got right than that, after 3 settled calls. A caller's page splits the record into "direction right, when the token moved that far" and "targets the token reached" | Padding a record with easy targets; a rank from one lucky call |
-| One running call per caller per token | Posting up and down at once and showing the winner |
-| The start price is the first relayed price *after* posting | Posting after the market moved |
-| The settlement rounds are checked on-chain to be the first after posting and after the end | Picking a convenient price |
+On-chain (enforced by the contract):
 
-Pumping or dumping a token to move it is trading like any other; the call is judged on the price, whoever moved it.
+| Rule                                                                              | Stops                                                                       |
+| --------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| Every call counts, sold or not; the contract keeps the score (`recordOf`)         | Showing only the winners                                                    |
+| A posting fee on every call; the bond of a sold wrong call is burned              | Spamming calls to find lucky streaks; selling calls you do not stand behind |
+| One running call per caller per token                                             | Posting up and down at once and showing the winner                          |
+| The start price is the first relayed price _after_ posting                        | Posting after the market moved                                              |
+| The settlement rounds are checked to be the first after posting and after the end | Picking a convenient price                                                  |
+
+On the website (computed from on-chain data by the demo server, anyone can recompute it):
+
+| Rule                                                                                                                                                                                                                                                                                                                                                                      | Stops                                                          |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| The ranking takes out luck: when a token moved as far as the target (from the real start and end prices), a coin picks the right direction half the time, so callers rank by how many more calls they got right than that, after 3 settled calls. A caller's page splits the record into "direction right, when the token moved that far" and "targets the token reached" | Padding a record with easy targets; a rank from one lucky call |
 
 ## Threat model: what stays private, who can see it, how to check
 
-| Data | Who can read it | How anyone can check the rules |
-|---|---|---|
-| Direction and minimum move | While the call runs: the caller and each address that paid (the ciphertext's access list in Zama's ACL). After settlement: everyone. | The contract publishes it with KMS-verified decryption; `getCall` returns it in the clear. |
-| Right or wrong | Everyone, after settlement | Recompute it from the published call and the two published prices. |
-| Caller, token, price, bond, end time, buyer addresses, start and end prices | Everyone | Events and `getCall`; prices name their mainnet block. |
+| Data                                                                        | Who can read it                                                                                                                                                    | How anyone can check the rules                                                                                                                                                           |
+| --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Direction and minimum move                                                  | While the call runs: the addresses on the ciphertexts' access list in Zama's ACL, that is the caller, each buyer, and anyone they add. After settlement: everyone. | The call page lists the access list from the ACL's events and asks the ACL live; after settlement the contract stores the call, decrypted with KMS signatures, and `getCall` returns it. |
+| Right or wrong                                                              | Everyone, after settlement                                                                                                                                         | Recompute it from the published call and the two published prices.                                                                                                                       |
+| Caller, token, price, bond, end time, buyer addresses, start and end prices | Everyone                                                                                                                                                           | Events and `getCall`; prices name their mainnet block.                                                                                                                                   |
 
-What still leaks, and what to do about it:
+### What still leaks
 
-- **Buyer addresses are public.** If a buyer trades the token on mainnet from the same address right after unlocking, anyone watching can infer the call's direction. The trade window says so and suggests another wallet.
-- **A buyer can pass a call on** (screenshots). The contract stops free riding on-chain, not off-chain.
+- **Readers can share.** Zama's ACL lets any address that may decrypt a ciphertext add other addresses (`ACL.allow`), and a buyer can always pass on a screenshot. The contract makes reading cost a payment; it does not stop a buyer from sharing. On-chain additions are visible on the call page.
+- **Buyer addresses are public.** If a buyer trades the token on mainnet from the same address right after unlocking, anyone watching can infer the call's direction. The trade window says so; the page keeps a call readable after a wallet switch so the buyer can trade from another wallet.
+- **Who calls on what is public:** the token and the caller of every call.
 - **The relay is trusted for prices** (above).
-- **Who calls on what is public**: the token and the caller of every call.
+
+### Misuse risks
+
+- **Moving the end price.** A call is judged on one mainnet price, read about 15 seconds after its public end time. On a thin token, a caller or a buyer can buy or sell at that moment to push the price across the target. On a bonding curve, buying and selling back costs little more than Four.meme's trading fee each way, so this is cheap on small tokens. We treat it as trading, not as something the contract can tell apart, and say so here; buyers should weigh a token's liquidity. Judging on an average over several mainnet blocks is in _Next milestone_.
+- **Several addresses per caller.** Anyone can open new addresses to restart a record; each call still costs the posting fee and every call in a record counts, so a long record is expensive to fake.
+- **Buying your own call** from another wallet shows a buyer but earns nothing: if it is right, 10% of the price goes to the platform; if it is wrong, the bond is burned.
+- **A stuck call.** If Zama's key holders never return the public decryption, a call stays in "Settling" and its refunds and bond stay locked; there is no timeout yet (see _Next milestone_).
 
 ## Why FHE and not commit-reveal
 
 - With commit-reveal the caller must come back to reveal, and a caller with a losing call simply does not. Here the contract judges the ciphertext and publishes the call itself; the caller never has to do anything after posting.
-- While the call runs it is readable only by the addresses that paid, enforced by the access list on the ciphertext. Paying and getting access happen in one transaction; nothing is sent off-chain.
+- Paying and getting access happen in one transaction, on the ciphertext's access list; nothing is sent off-chain and nobody has to hand the buyer a key.
 - The 1% floor is applied to a number nobody can see.
 
 ## Trading (BNB Chain mainnet, real BNB)
 
-After unlocking an up call on a token still on its bonding curve and priced in BNB, the trade window estimates the buy with Four.meme's `tryBuy` and buys through Four.meme's own `buyTokenAMAP`, with at most 5% slippage, after switching the wallet to BNB Chain mainnet. Graduated tokens and tokens priced in other currencies open on four.meme or PancakeSwap. Down calls: Four.meme has no short selling, so the window points holders to four.meme. The site never trades by itself.
+After unlocking an up call on a classic Four.meme token still on its bonding curve and priced in BNB, the trade window estimates the buy with Four.meme's `tryBuy` and buys through Four.meme's own `buyTokenAMAP`, with at most 5% slippage, after switching the wallet to BNB Chain mainnet. OpenFour tokens, graduated tokens and tokens priced in other currencies open on four.meme or PancakeSwap. Down calls: Four.meme has no short selling, so the window points holders to four.meme. To trade from a different wallet than the one that unlocked, switch accounts in the wallet: the tab keeps the call it read. The site never trades by itself.
+
+## Simulated and mocked parts
+
+- Calls, bonds, fees, payments and refunds run on BNB Chain **testnet** with test BNB. Only the trade button uses real BNB, on mainnet.
+- Token prices are **real mainnet prices**, copied by the relay (not read on-chain by the contract).
+- The contract tests run on Zama's **FHEVM mock**; the live demo runs on Zama's real testnet protocol and key holders.
+- `DEMO_FAKE` fills the demo server with synthetic calls to test paging and ranking at scale; it is never set on the public site.
 
 ## Tested
 
-- **Contract tests**: 19 tests on Hardhat with the FHEVM mock (`npx hardhat test test/SealedCalls.ts`), with the production optimizer settings. They cover: only the relayer pushes prices, each round keeps its mainnet block; any token can be called, and one the relay never prices is voided and refunded; only the caller and paying buyers can decrypt; the 1% floor; exact bond, posting fee and price; right, wrong and down calls (a sold wrong call burns the bond, an unsold one returns it, the fee is kept either way); judged only at the end (a price that passed the target and fell back is wrong); the settlement rounds must be the first after posting and after the end; forged results and result-only proofs refused; the call published at settlement; stale or missing prices void the call, and a void call is published once; a hostile caller or buyer contract cannot block settlement or refunds and settling stays under 500k gas; unique names; one running call per token; bad parameters; an input proof bound to the caller.
+- **Contract tests**: 19 tests on Hardhat with the FHEVM mock (`npm test`), with the production optimizer settings; about 97% of contract lines covered (`npm run test:coverage`). They cover: only the relayer pushes prices, each round keeps its mainnet block; any token can be called, and one the relay never prices is voided and refunded; only the caller and paying buyers are granted access; the 1% floor; exact bond, posting fee and price; right, wrong and down calls (a sold wrong call burns the bond, an unsold one returns it, the fee is kept either way); judged only at the end (a price that passed the target and fell back is wrong); the settlement rounds must be the first after posting and after the end; forged results and result-only proofs refused; the call published at settlement; stale or missing prices void the call, and a void call is published once; a hostile caller or buyer contract cannot block settlement or refunds and settling stays under 500k gas; unique names; one running call per token; bad parameters; an input proof bound to the caller.
 - **The tests catch what they claim**: `npm run mutate` (`scripts/mutation-check.mjs`) removes each of 41 guards from the contracts in turn, on a copy, and checks that a test fails each time: 41 of 41.
-- **On BNB Chain testnet**, from the web page in headless Chrome with test wallets (`web/e2e/browser-e2e.cjs`): a caller pasted the address of a Four.meme token nobody had called before and posted an encrypted call on it ([`0xebca…b7c6`](https://testnet.bscscan.com/tx/0xebcae3c71de9e593b8a735405e98ff7021b60a80f6864224f5d0246d1479b7c6)); the relay pushed its start price 5 seconds later ([mainnet block 140228600](https://testnet.bscscan.com/tx/0x6f74de453e2a99309debcfb2534ec74b04d9457b4adbe1913734871273aee086)); another wallet paid and decrypted it ([`0xa81e…7e78`](https://testnet.bscscan.com/tx/0xa81ea7ffc146b53f029cd9348a47d5b1870a7619afdf0704d6d1810b57a67e78)). After the end the keeper settled it on the encrypted call ([settle](https://testnet.bscscan.com/tx/0x456cdee6cdfa68ebe76b24c3345fd67fda240a00c0f436dd758b45aac10cf30e)) and published it with the KMS signatures ([finalize](https://testnet.bscscan.com/tx/0xd7f83c3ed63085e0d65ca4328a77c70f00e7b9d7923bca7e8133ff1cfa88b8b6)): up at least 5%, the token rose 36%, right. These ran on the previous deployment `0x551E…3514`, which shares the price book; the current one only adds the posting fee and the unsold-bond rule.
-- **Prices checked against mainnet**: the relayed prices equal Four.meme's `lastPrice` at the recorded mainnet block (checked for 币安股票 and 太羊); a graduated token (TST, read from its PancakeSwap V3 pool) was within 0.4% of its V2 pair.
+- **On BNB Chain testnet**, from the web page in headless Chrome with test wallets (`web/e2e/browser-e2e.cjs`): a caller pasted the address of a Four.meme token nobody had called before and posted an encrypted call on it ([`0xebca…b7c6`](https://testnet.bscscan.com/tx/0xebcae3c71de9e593b8a735405e98ff7021b60a80f6864224f5d0246d1479b7c6)); the relay pushed its start price 13 seconds later ([mainnet block 140228600](https://testnet.bscscan.com/tx/0x6f74de453e2a99309debcfb2534ec74b04d9457b4adbe1913734871273aee086)); another wallet paid and decrypted it ([`0xa81e…7e78`](https://testnet.bscscan.com/tx/0xa81ea7ffc146b53f029cd9348a47d5b1870a7619afdf0704d6d1810b57a67e78)). After the end the keeper settled it on the encrypted call ([settle](https://testnet.bscscan.com/tx/0x456cdee6cdfa68ebe76b24c3345fd67fda240a00c0f436dd758b45aac10cf30e)) and published it with the KMS signatures ([finalize](https://testnet.bscscan.com/tx/0xd7f83c3ed63085e0d65ca4328a77c70f00e7b9d7923bca7e8133ff1cfa88b8b6)): up at least 5%, the token rose 36%, right. This ran on the previous deployment `0x551E…3514`, which shares the price book; the current one adds the posting fee and the unsold-bond rule. On the current deployment, an unsold wrong call returned its bond and paid the fee: [call #0](https://sealed-calls.kubrai.xyz/c/0).
+- **Prices checked against mainnet**: the relayed prices equal Four.meme's `lastPrice` at the recorded mainnet block (checked for 币安股票 and 太羊); a graduated token (TST, read from its PancakeSwap V3 pool) was within 0.4% of its V2 pair; an OpenFour token's price (LARVA) equals its curve's quote/token liquidity ratio.
 - **Trade button**: the Four.meme buy was simulated on mainnet with `eth_call` (0.01 BNB → about 754,000 BLIQ, 1% Four.meme fee); no real buy was sent by us.
 - **Earlier versions on testnet** (kept for their on-chain history): [`0x9E81…2D9E`](https://testnet.bscscan.com/address/0x9E81A4f199f8504e00BEc613cdeCdA1bE9692D9E) (major coins, test USDC), [`0x06C3…339B`](https://testnet.bscscan.com/address/0x06C31a98DA530d251AD3C1325179754EEB46339B) and [`0x9E3A…6aD5`](https://testnet.bscscan.com/address/0x9E3A57e019Fbe942973BA47EE469a795e20f6aD5) (major coins in BNB), [`0x7aAb…b836`](https://testnet.bscscan.com/address/0x7aAb8EaF64c6ecD182D4C63b885d4dCa21D1b836) (Four.meme tokens with one feed contract per token, added on request), [`0x551E…3514`](https://testnet.bscscan.com/address/0x551E8b273f50984Ca4dbD56FCd404214a3423514) (same price book, bond burned on every wrong call). Each ran the full cycle on-chain, for example on `0x9E81…`: [settle](https://testnet.bscscan.com/tx/0x330bb6372096eeecdda90619934bc91bce1dbe9c7ebb67eecf6c8788c812079e), [finalize with KMS signatures](https://testnet.bscscan.com/tx/0x2335e31d531f443668a6c7be5f7c83e74a24f07f1fdff02f6d72f2ae078af036), [refund](https://testnet.bscscan.com/tx/0x36f8a96866f755689be2190f755699241459e9a4e5a7981c67a06997c6346a2f).
+
+## Path to mainnet
+
+- **When Zama's protocol runs on BNB Chain mainnet**, the market moves to the chain Four.meme is on and reads prices there: Four.meme's helper and OpenFour Tools are view functions another contract can call. The relay and the PriceBook go away, and with them the one trusted part.
+- **Before that**, the relay can be made less trusted without changing the market: several independent relayers with the median taken, or rounds signed by more than one party.
+- **Already permissionless:** anyone can settle, finalize, refund and void, so no operator has to stay online for buyers to get their money back (as long as the relay and Zama's key holders do).
+- **Before real money:** the items in _Next milestone_, an external audit of `SealedCalls.sol`, and a cap on prices until then.
+
+## Next milestone
+
+1. A timeout out of "Settling": if Zama's public decryption has not arrived after a few days, anyone can void the call and everyone is refunded.
+2. Judge on an average of several mainnet blocks around the end, so one block cannot decide a call.
+3. Two or more relayers, median price.
+4. A launch mechanism for OpenFour Hub: a token's creator can post sealed calls at launch that unlock on purchase, so early buyers pay for the creator's own plan and get refunded if it misses.
 
 ## Run it
 
@@ -99,15 +158,15 @@ Needs Node.js 22.
 
 ```bash
 npm install
-npx hardhat test test/SealedCalls.ts     # contract tests on the FHEVM mock
-npm run mutate                           # remove each guard in turn; every one must make a test fail
+npm test                    # contract tests on the FHEVM mock
+npm run mutate              # remove each guard in turn; every one must make a test fail
 
-# deploy to BNB Chain testnet: the PriceBook (with its relayer address) once, then the market with the PriceBook
-# address in ignition/parameters.fee.json
+# deploy to BNB Chain testnet: the PriceBook once (relayer address in ignition/parameters.pricebook.json),
+# then the market (PriceBook address in ignition/parameters.fee.json)
 npx hardhat keystore set BSC_TESTNET_RPC_URL       # or export them as environment variables
 npx hardhat keystore set BSC_TESTNET_PRIVATE_KEY
-npx hardhat ignition deploy --network bscTestnet --build-profile production \
-  --parameters ignition/parameters.fee.json ignition/modules/SealedCalls.ts
+npm run deploy:pricebook
+npm run deploy:market
 
 # price relay (the relayer key) and keeper (any funded testnet key); each file contains <NAME>=0x...
 RELAYER_KEY_FILE=relay.env RELAYER_KEY_NAME=PRIVATE_KEY START_BLOCK=<deploy block> node scripts/relay.mjs
@@ -119,28 +178,32 @@ MARKET_ADDRESS=0xc5a26D0AC645c71174d0dCbF1195ff8d9c2f0a2a PRICEBOOK_ADDRESS=0x20
   START_BLOCK=149363070 node server.mjs   # http://127.0.0.1:5058
 ```
 
-The page needs a browser wallet with a little test BNB to post or unlock ([faucet](https://www.bnbchain.org/en/testnet-faucet)); without one it is read-only.
+The page needs a browser wallet with a little test BNB to post or unlock ([faucet](https://www.bnbchain.org/en/testnet-faucet)); without one it is read-only, and every call page's check panel still works.
 
 ## Limits
 
 - Calls and payments are on testnet with test BNB; only the trade button uses real BNB, on mainnet.
 - Prices are relayed (trusted relay, checkable against mainnet), twice per call: after the post and after the end.
 - A call is judged on the price at the end only, not on whether the target was reached before.
-- Encrypting a call takes 10 to 40 seconds in the browser; decrypting about 5 seconds; a result comes a few minutes after the end.
-- A caller can open several addresses; each has its own public record and each call costs a posting fee.
+- Encrypting a call takes 10 to 40 seconds in the browser; reading one about 8 seconds; a result comes a few minutes after the end.
+- A call stuck in "Settling" has no timeout yet (see _Misuse risks_).
+- An OpenFour token that has left its curve is priced only if it trades on a PancakeSwap V2 or V3 pool.
 
 ## Files
 
-| File | Role |
-|---|---|
-| `contracts/SealedCalls.sol` | The market: names, post, buy, settle, finalize, refund, reveal, void, withdraw |
-| `contracts/feeds/PriceBook.sol` | Relayed price rounds per token, each with its mainnet block |
-| `test/SealedCalls.ts`, `contracts/test/Recipients.sol` | Tests, with a hostile recipient |
-| `scripts/relay.mjs`, `scripts/fourmeme-price.mjs` | Price relay from mainnet (Four.meme helper, PancakeSwap pools) |
-| `scripts/keeper.mjs` | Settles, finalizes, refunds |
-| `scripts/mutation-check.mjs` | Removes each guard in turn and checks a test fails |
-| `ignition/` | Deployment module and the BNB Chain testnet deployment record |
-| `web/og.mjs` | Link previews for shared calls (`/c/<id>`): page meta and a 1200x630 image; an open call's preview shows only what is public |
-| `web/` | Demo site (Vite, viem, `@fhevm/sdk`) and its browser test. The server keeps an in-memory index and serves paged, sorted queries; `DEMO_FAKE=600` fills it with synthetic calls to check paging and ranking |
+| File                                                   | Role                                                                                                                                                 |
+| ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `contracts/SealedCalls.sol`                            | The market: names, post, buy, settle, finalize, refund, reveal, void, withdraw                                                                       |
+| `contracts/feeds/PriceBook.sol`                        | Relayed price rounds per token, each with its mainnet block                                                                                          |
+| `test/SealedCalls.ts`, `contracts/test/Recipients.sol` | Tests, with a hostile recipient                                                                                                                      |
+| `scripts/relay.mjs`, `scripts/fourmeme-price.mjs`      | Price relay from mainnet (Four.meme helper, OpenFour Tools, PancakeSwap pools)                                                                       |
+| `scripts/keeper.mjs`                                   | Settles, finalizes, refunds                                                                                                                          |
+| `scripts/mutation-check.mjs`                           | Removes each guard in turn and checks a test fails                                                                                                   |
+| `ignition/`                                            | Deployment modules (PriceBook, SealedCalls) and the BNB Chain testnet deployment record                                                              |
+| `web/server.mjs`                                       | Demo server: in-memory index of calls, access grants and receipts; paged, sorted queries; link pages                                                 |
+| `web/og.mjs`                                           | Link previews for shared calls (`/c/<id>`): page meta and a 1200x630 image; an open call's preview shows only what is public                         |
+| `web/src/`                                             | Demo site (Vite, viem, `@fhevm/sdk`); `web/e2e/` its browser test. `DEMO_FAKE=600` fills the server with synthetic calls to check paging and ranking |
 
-Built for the BNB Privacy Hackathon (Zama and Four.meme tracks), on Zama's [fhevm-hardhat-template](https://github.com/zama-ai/fhevm-hardhat-template) (its README: [docs/TEMPLATE_README.md](docs/TEMPLATE_README.md)).
+## License
+
+MIT (see `LICENSE`). Built for the BNB Privacy Hackathon (Zama and Four.meme tracks), starting from Zama's [fhevm-hardhat-template](https://github.com/zama-ai/fhevm-hardhat-template) (BSD-3-Clause-Clear, kept in `docs/TEMPLATE_LICENSE`; its README is in `docs/TEMPLATE_README.md`).

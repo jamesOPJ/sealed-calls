@@ -1,17 +1,17 @@
 // Contract addresses come from the server (/api/*), so the same build can point at any deployment.
-export const RPC = "https://bsc-testnet.publicnode.com"
-export const SEPOLIA_RPC = "https://ethereum-sepolia-rpc.publicnode.com"
-export const EXPLORER = "https://testnet.bscscan.com"
-export const SOURCIFY = "https://sourcify.dev/server/repo-ui/97/"
-export const REPO = "" // set once the repository is public
-export const FAUCET = "https://www.bnbchain.org/en/testnet-faucet"
-export const MIN_BOND_BNB = 0.002
-export const POST_FEE_BNB = 0.0005 // shown before connecting; the post itself reads postFee from the contract
-export const STATUS = ["Open", "Settling", "Right", "Wrong", "Void"]
+export const RPC = 'https://bsc-testnet.publicnode.com';
+export const SEPOLIA_RPC = 'https://ethereum-sepolia-rpc.publicnode.com';
+export const EXPLORER = 'https://testnet.bscscan.com';
+export const SOURCIFY = 'https://sourcify.dev/server/repo-ui/97/';
+export const REPO = ''; // set once the repository is public
+export const FAUCET = 'https://www.bnbchain.org/en/testnet-faucet';
+export const MIN_BOND_BNB = 0.002;
+export const POST_FEE_BNB = 0.0005; // shown before connecting; the post itself reads postFee from the contract
+export const STATUS = ['Open', 'Settling', 'Right', 'Wrong', 'Void'];
 
 // BNB Chain mainnet, where Four.meme tokens trade. Used to read token data and, when the user asks, to trade.
-export const MAINNET_RPC = "https://bsc-rpc.publicnode.com"
-export const MAINNET_EXPLORER = "https://bscscan.com"
-export const FOURMEME_HELPER3 = "0xF251F83e40a78868FcfA3FA4599Dad6494E46034"
-export const fourMemeTokenUrl = (token) => `https://four.meme/token/${token}`
-export const pancakeSwapUrl = (token) => `https://pancakeswap.finance/swap?chain=bsc&outputCurrency=${token}`
+export const MAINNET_RPC = 'https://bsc-rpc.publicnode.com';
+export const MAINNET_EXPLORER = 'https://bscscan.com';
+export const FOURMEME_HELPER3 = '0xF251F83e40a78868FcfA3FA4599Dad6494E46034';
+export const fourMemeTokenUrl = (token) => `https://four.meme/token/${token}`;
+export const pancakeSwapUrl = (token) => `https://pancakeswap.finance/swap?chain=bsc&outputCurrency=${token}`;

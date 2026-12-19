@@ -2,10 +2,8 @@ import fhevmPlugin from '@fhevm/hardhat-plugin-v3';
 import hardhatToolboxViemPlugin from '@nomicfoundation/hardhat-toolbox-viem';
 import { configVariable, defineConfig } from 'hardhat/config';
 
-import templateTasks from './tasks/index.js';
-
 export default defineConfig({
-  plugins: [hardhatToolboxViemPlugin, fhevmPlugin, templateTasks],
+  plugins: [hardhatToolboxViemPlugin, fhevmPlugin],
   solidity: {
     profiles: {
       // Same optimizer settings as production, so tests run the bytecode that gets deployed.
