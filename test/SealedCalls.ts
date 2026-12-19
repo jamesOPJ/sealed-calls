@@ -215,6 +215,28 @@ void describe('SealedCalls', async function () {
     assert.deepEqual(await ctx.market.read.recordOf([caller.account.address]), { posted: 1, right: 0, wrong: 0, voided: 1 });
   });
 
+  void it('voids the call when the start price came too late', async function () {
+    // First Chainlink round 3 hours after posting (limit 2 h): touching is refused and settlement voids the call.
+    let ctx = await setup();
+    let call = await post(ctx, true, 200, BNB(0.01), 5n);
+    await networkHelpers.time.increaseTo(call.postedAt + 3n * HOUR + 600n);
+    const lateEntry = await pushAndId(ctx, 600, call.postedAt + 3n * HOUR);
+    const high = await pushAndId(ctx, 650, call.postedAt + 3n * HOUR + 300n);
+    await assert.rejects(ctx.market.write.touch([call.id, lateEntry, high]));
+    await networkHelpers.time.increaseTo(call.expiry + HOUR + 60n);
+    let exitRound = await pushAndId(ctx, 650, call.expiry + 300n);
+    await ctx.market.write.settle([call.id, lateEntry, exitRound]);
+    assert.equal((await ctx.market.read.getCall([call.id])).status, Status.Void);
+
+    // No round at all between posting and the end: the first round after posting is after the end.
+    ctx = await setup();
+    call = await post(ctx, true, 200, BNB(0.01), 1n);
+    await networkHelpers.time.increaseTo(call.expiry + HOUR + 60n);
+    exitRound = await pushAndId(ctx, 650, call.expiry + 300n);
+    await ctx.market.write.settle([call.id, exitRound, exitRound]);
+    assert.equal((await ctx.market.read.getCall([call.id])).status, Status.Void);
+  });
+
   void it('voids a call when no price arrives at all', async function () {
     const ctx = await setup();
     const call = await post(ctx, true, 200);
