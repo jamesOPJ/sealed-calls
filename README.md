@@ -2,7 +2,7 @@
 
 **Follow memecoin calls. Pay only when they are right.**
 
-In a paid Telegram call group you pay first, the losing calls get deleted, and the screenshots only show winners ("Losing alpha drops are usually ignored or deleted", [Protos, 2024](https://protos.com/crypto-traders-down-bad-thanks-to-alpha-groups-that-cost-1000/)).
+Paid crypto call groups charge $50 to over $1,000 a month, and losing calls disappear. You pay first, the highlights shared on social media are "overwhelmingly profitable", and "losing alpha drops are usually ignored or deleted" ([Protos, 2024](https://protos.com/crypto-traders-down-bad-thanks-to-alpha-groups-that-cost-1000/)).
 
 Sealed Calls puts the call itself on BNB Chain, encrypted. A caller posts "up at least 25% by tonight" on a [Four.meme](https://four.meme) token; only buyers can read it, for a small BNB price. When it ends, the contract judges the call against the token's price **without decrypting it** (Zama FHE). If it is wrong, every buyer gets their BNB back automatically. Then the call is published, so anyone can check the verdict and the caller's whole record.
 
