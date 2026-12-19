@@ -35,20 +35,26 @@
       <ol class="steps">
         <li><b>1</b><div><strong>Pick a caller</strong><span>Every call they ever posted is scored by the contract. Nothing can be deleted.</span></div></li>
         <li><b>2</b><div><strong>Unlock a call</strong><span>Pay the price on the card in tBNB. If the call never reaches its target, you get it back automatically.</span></div></li>
-        <li><b>3</b><div><strong>Trade it yourself</strong><span>You see the direction and the target price. Act on it before the call ends.</span></div></li>
+        <li><b>3</b><div><strong>Trade it yourself</strong><span>You see the direction and the target price while it can still be traded. Everyone else sees it only once it settles.</span></div></li>
       </ol>
     </div>
     <div class="kpis" id="kpis"></div>
     <div class="toolbar">
-      <div class="chips" role="tablist" aria-label="Filter calls">
-        <button class="chip" data-filter="open">Open now</button>
-        <button class="chip" data-filter="ended">Ended</button>
-        <button class="chip" data-filter="mine">Mine</button>
-        <button class="chip" data-filter="all">All</button>
+      <div class="chips" role="tablist" aria-label="Which calls">
+        <button class="chip" data-status="open">Open now</button>
+        <button class="chip" data-status="ended">Ended</button>
+        <button class="chip" data-status="mine">Mine</button>
+        <button class="chip" data-status="all">All</button>
       </div>
-      <div id="callerFilter"></div>
+      <div class="controls">
+        <select id="cAsset" aria-label="Asset"><option value="all">All assets</option></select>
+        <select id="cSort" aria-label="Sort"></select>
+        <input id="cSearch" type="search" placeholder="Search caller" aria-label="Search caller by name or address" autocomplete="off">
+      </div>
     </div>
+    <p class="count" id="callsCount"></p>
     <div class="grid" id="callsGrid"><p class="empty">Loading calls…</p></div>
+    <div class="more"><button class="ghost" id="callsMore" hidden>Show more</button></div>
   </section>
 
   <!-- ============================================================ callers -->
@@ -57,7 +63,42 @@
       <h2>Callers</h2>
       <p>Ranked by the lowest hit rate their record still supports (95% confidence), so three lucky calls do not beat a long record. Every call counts, sold or not.</p>
     </div>
+    <div class="toolbar">
+      <div class="chips" aria-label="Minimum settled calls">
+        <button class="chip" data-min="0">Everyone</button>
+        <button class="chip" data-min="5">5+ settled</button>
+        <button class="chip" data-min="20">20+ settled</button>
+      </div>
+      <div class="controls">
+        <select id="kSort" aria-label="Sort callers">
+          <option value="rank">Most reliable</option>
+          <option value="hit">Highest hit rate</option>
+          <option value="bold">Boldest targets</option>
+          <option value="calls">Most calls</option>
+          <option value="earned">Most earned</option>
+          <option value="new">Newest</option>
+        </select>
+        <input id="kSearch" type="search" placeholder="Search name or address" aria-label="Search callers" autocomplete="off">
+      </div>
+    </div>
+    <p class="count" id="callersCount"></p>
     <div class="callers" id="callersList"></div>
+    <div class="more"><button class="ghost" id="callersMore" hidden>Show more</button></div>
+  </section>
+
+  <!-- ============================================================ one caller -->
+  <section class="view" id="view-caller" hidden>
+    <p><a href="#callers">← All callers</a></p>
+    <div class="profile" id="profile"></div>
+    <div class="toolbar">
+      <div class="chips" aria-label="Which calls">
+        <button class="chip" data-pstatus="open">Open now</button>
+        <button class="chip" data-pstatus="ended">Past calls</button>
+      </div>
+    </div>
+    <p class="count" id="profileCount"></p>
+    <div class="grid" id="profileGrid"></div>
+    <div class="more"><button class="ghost" id="profileMore" hidden>Show more</button></div>
   </section>
 
   <!-- ============================================================ post -->
@@ -114,7 +155,7 @@
         <li><strong>Post.</strong> The caller picks an asset, up or down, a minimum move and an end time. Direction and move are encrypted in the browser with Zama FHE. The caller locks a bond in BNB: the price, at least 0.002 tBNB.</li>
         <li><strong>Unlock.</strong> A buyer pays the price in BNB. In the same transaction the contract gives that wallet the right to decrypt the call; the buyer signs one free message and reads it in the browser.</li>
         <li><strong>Watch.</strong> Every new high and new low Chainlink price after the start goes to the contract (a keeper does it; anyone can). The contract checks under encryption whether that price reached the target and remembers it. Nobody learns the answer yet.</li>
-        <li><strong>Settle.</strong> One hour after the end, the contract combines those checks with the first price after the end and makes only one bit public: right or wrong. The answer comes with signatures from Zama's key holders, which the contract verifies.</li>
+        <li><strong>Settle and publish.</strong> One hour after the end, the contract combines those checks with the first price after the end. The result and the call itself are decrypted together and come back with signatures from Zama's key holders, which the contract verifies. From then on anyone can read the call and check the verdict.</li>
         <li><strong>Pay out.</strong> Right: the caller gets the bond back plus what buyers paid, minus 10%. Wrong: every buyer gets their BNB back and the bond is burned. Nobody profits from a wrong call. No Chainlink price for 2 hours: everything is refunded and the call does not count.</li>
       </ol>
       <div class="how-cards">
@@ -131,15 +172,15 @@
         <div class="card">
           <h3>Why FHE and not commit-reveal</h3>
           <ul>
-            <li>Commit-reveal publishes the call at the end, so anyone could copy a good caller's record for free. Here it stays sealed: the contract computes on the ciphertext.</li>
-            <li>A caller cannot hide a losing call, because there is no reveal step to skip.</li>
-            <li>Paying and getting access happen in one transaction. Nothing is sent off-chain.</li>
+            <li>With commit-reveal the caller must come back to reveal, and a losing caller simply does not. Here the contract judges the ciphertext and publishes the call itself.</li>
+            <li>While the call runs, only wallets that paid can read it, enforced by the ciphertext's access list. Paying and getting access happen in one transaction.</li>
+            <li>The verdict is computed on encrypted data during the call and can be rechecked by anyone afterwards.</li>
           </ul>
         </div>
         <div class="card">
           <h3>Who sees what</h3>
           <table>
-            <tr><td>Direction and target</td><td>The caller and each wallet that paid. Nobody else, also after the end.</td></tr>
+            <tr><td>Direction and target</td><td>While it runs: the caller and each wallet that paid. Once it settles: everyone.</td></tr>
             <tr><td>Right or wrong</td><td>Everyone, after settlement.</td></tr>
             <tr><td>Caller, asset, price, bond, end time, buyers, Chainlink prices</td><td>Everyone.</td></tr>
           </table>
@@ -149,7 +190,6 @@
           <ul>
             <li>Testnet only. Test BNB has no value and Chainlink's testnet prices are not market prices.</li>
             <li>A buyer can pass a call on. The contract stops free riding on-chain, not screenshots.</li>
-            <li>Right or wrong is public; with the public high and low it hints at a settled call's direction.</li>
             <li>A caller who submits prices from their own wallet reveals their direction; let the keeper do it.</li>
           </ul>
         </div>

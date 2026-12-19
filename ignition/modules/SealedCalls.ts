@@ -8,8 +8,9 @@ const FEEDS = [
 ];
 const MIN_BOND = 2_000_000_000_000_000n; // 0.002 BNB
 
-// Payments in native BNB. (The first deployment, SealedCallsModule, used a test USDC token.)
-export default buildModule('SealedCallsBnbModule', (m) => {
+// Current version: BNB payments, touch counts, calls published at settlement. Earlier deployments on chain 97:
+// SealedCallsModule (test USDC, settled at expiry), SealedCallsBnbModule (BNB, touch, calls never published).
+export default buildModule('SealedCallsRevealModule', (m) => {
   const treasury = m.getAccount(0);
   const market = m.contract('SealedCalls', [treasury, MIN_BOND, FEEDS]);
   return { market };

@@ -50,7 +50,9 @@ function walletHandler() {
         return null
       case "eth_sendTransaction": {
         const tx = params[0]
-        return signer.sendTransaction({ to: tx.to, data: tx.data, value: tx.value ? BigInt(tx.value) : 0n, gas: tx.gas ? BigInt(tx.gas) : undefined })
+        // Like a wallet: use the fees the page suggests.
+        const big = (v) => (v ? BigInt(v) : undefined)
+        return signer.sendTransaction({ to: tx.to, data: tx.data, value: big(tx.value) ?? 0n, gas: big(tx.gas), maxFeePerGas: big(tx.maxFeePerGas), maxPriorityFeePerGas: big(tx.maxPriorityFeePerGas) })
       }
       case "eth_signTypedData_v4":
         return account.signTypedData(typedFromJson(typeof params[1] === "string" ? JSON.parse(params[1]) : params[1]))
@@ -149,7 +151,7 @@ const waitModal = (page, re, ms = 300000) =>
         await Promise.race([waitModal(page, /Posted\./), page.waitForSelector("#psMsg.bad", { timeout: 300000 })])
       } else if (mode === "unlock") {
         const [id] = rest
-        await page.evaluate(() => document.querySelector('[data-filter="all"]').click())
+        await page.evaluate(() => document.querySelector('[data-status="all"]').click())
         await page.waitForSelector(`[data-unlock="${id}"]`, { timeout: 30000 })
         await page.click(`[data-unlock="${id}"]`)
         await page.waitForSelector("#payBtn")
@@ -158,7 +160,7 @@ const waitModal = (page, re, ms = 300000) =>
         await Promise.race([waitModal(page, /AT LEAST/), page.waitForSelector("#psMsg.bad", { timeout: 300000 })])
       } else if (mode === "reveal") {
         const [id] = rest
-        await page.evaluate(() => document.querySelector('[data-filter="all"]').click())
+        await page.evaluate(() => document.querySelector('[data-status="all"]').click())
         await page.waitForSelector(`[data-reveal="${id}"]`, { timeout: 30000 })
         await page.click(`[data-reveal="${id}"]`)
         await Promise.race([waitModal(page, /AT LEAST/), page.waitForSelector("#psMsg.bad", { timeout: 300000 })])
