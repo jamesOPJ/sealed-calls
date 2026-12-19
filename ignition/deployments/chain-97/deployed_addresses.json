@@ -5,5 +5,7 @@
   "SealedCallsBnbModule#SealedCalls": "0x06C31a98DA530d251AD3C1325179754EEB46339B",
   "SealedCallsRevealModule#SealedCalls": "0x9E3A57e019Fbe942973BA47EE469a795e20f6aD5",
   "SealedCallsMemeModule#FeedRegistry": "0xD6dAe9A2013d162A567F28bFC50A6342518663F2",
-  "SealedCallsMemeModule#SealedCalls": "0x7aAb8EaF64c6ecD182D4C63b885d4dCa21D1b836"
+  "SealedCallsMemeModule#SealedCalls": "0x7aAb8EaF64c6ecD182D4C63b885d4dCa21D1b836",
+  "SealedCallsBookModule#PriceBook": "0x2069800F1AE20E4cba1f06cb7b6d168067fA76b8",
+  "SealedCallsBookModule#SealedCalls": "0x551E8b273f50984Ca4dbD56FCd404214a3423514"
 }

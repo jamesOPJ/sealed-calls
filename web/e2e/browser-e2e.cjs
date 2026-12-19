@@ -2,7 +2,7 @@
 // Usage:
 //   node e2e/browser-e2e.cjs shot                                   screenshots, no wallet (desktop + phone)
 //   node e2e/browser-e2e.cjs name   <keyfile> <NAME> <newName>
-//   node e2e/browser-e2e.cjs post   <keyfile> <NAME> <token symbol> <up|down> <pct> <hours> <price>
+//   node e2e/browser-e2e.cjs post   <keyfile> <NAME> <token symbol or address> <up|down> <pct> <hours> <price>
 //   node e2e/browser-e2e.cjs unlock <keyfile> <NAME> <callId>
 //   node e2e/browser-e2e.cjs reveal <keyfile> <NAME> <callId>
 //   node e2e/browser-e2e.cjs trade  <keyfile> <NAME> <callId>         (reads the estimate; never buys)
@@ -140,9 +140,11 @@ const waitModal = (page, re, ms = 300000) =>
         const [asset, dir, pct, hours, price] = rest
         await page.goto(SITE + "#post", { waitUntil: "networkidle0" })
         await page.type("#fTokenSearch", asset)
-        // Wait until the results show this token, so a stale list is never clicked.
-        await page.waitForFunction((a) => [...document.querySelectorAll(".token-opt b")].some((b) => b.textContent === a), { timeout: 20000 }, asset)
-        await page.evaluate((a) => [...document.querySelectorAll(".token-opt")].find((o) => o.querySelector("b").textContent === a).click(), asset)
+        // Wait until the results show this token (by symbol, or by address when one was pasted), so a stale list is
+        // never clicked.
+        const pick = (a) => [...document.querySelectorAll(".token-opt")].find((o) => o.querySelector("b").textContent === a || (o.dataset.token || "").toLowerCase() === a.toLowerCase())
+        await page.waitForFunction((src, a) => !!new Function(`return ${src}`)()(a), { timeout: 20000 }, pick.toString(), asset)
+        await page.evaluate((src, a) => new Function(`return ${src}`)()(a).click(), pick.toString(), asset)
         await page.waitForSelector(".picked", { timeout: 10000 })
         await page.click(`[data-dir="${dir}"]`)
         await page.click(`[data-h="${hours}"]`)

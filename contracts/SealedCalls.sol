@@ -5,13 +5,9 @@ import {FHE, ebool, euint16, externalEbool, externalEuint16} from "@fhevm/solidi
 import {ZamaMultiChainConfig} from "@fhevm/solidity/config/ZamaConfig.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
-interface IAggregatorV3 {
-    function latestRoundData() external view returns (uint80, int256, uint256, uint256, uint80);
-    function getRoundData(uint80 roundId) external view returns (uint80, int256, uint256, uint256, uint80);
-}
-
-interface IFeedRegistry {
-    function isFeed(address feed) external view returns (bool);
+interface IPriceBook {
+    function latestRoundData(address token) external view returns (uint80, int256, uint256, uint256, uint80);
+    function getRoundData(address token, uint80 roundId) external view returns (uint80, int256, uint256, uint256, uint80);
 }
 
 /// @title Sealed Calls: paid memecoin calls that stay encrypted while they are for sale, and are free when wrong
@@ -19,8 +15,9 @@ interface IFeedRegistry {
 ///         Buyers pay BNB to decrypt it. At the end the contract compares the call with the token's price under FHE,
 ///         then decrypts the result together with the call itself, so everyone can check the verdict. Right: the caller
 ///         is paid. Wrong: every buyer is refunded and the bond is burned.
-/// @dev No owner, no upgrade, no admin withdrawal. Prices come from feeds in the registry (relayed from mainnet, see
-///      RelayFeed): the relayer is the one trusted party, and every round it pushes names the mainnet block it read.
+/// @dev No owner, no upgrade, no admin withdrawal. Prices come from the PriceBook (relayed from mainnet): the relayer is
+///      the one trusted party, and every round it pushes names the mainnet block it read. Any token address can be
+///      called; a token the relayer never prices gets no rounds, and its calls are voided and refunded.
 contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
     /// @notice Targets below this move are raised to it under encryption, so trivial calls cannot pad a record.
     uint16 public constant MIN_MOVE_BPS = 100;
@@ -44,7 +41,7 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
 
     struct Call {
         address caller;
-        address feed;
+        address token;
         uint64 postedAt;
         uint64 expiry;
         uint128 price;
@@ -71,20 +68,20 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
 
     address public immutable treasury;
     uint128 public immutable minBond;
-    IFeedRegistry public immutable registry;
+    IPriceBook public immutable priceBook;
 
     Call[] private _calls;
     mapping(uint256 id => mapping(address buyer => bool)) public hasBought;
     mapping(uint256 id => mapping(address buyer => bool)) public refunded;
     mapping(address caller => Record) private _records;
-    /// @notice One running call per caller per feed, so a caller cannot post both directions at once.
-    mapping(address caller => mapping(address feed => uint64)) public runningUntil;
+    /// @notice One running call per caller per token, so a caller cannot post both directions at once.
+    mapping(address caller => mapping(address token => uint64)) public runningUntil;
     /// @notice Payments an address could not receive (a contract that rejects BNB); claimable with withdraw().
     mapping(address account => uint256) public owed;
     mapping(address account => string) public nameOf;
     mapping(bytes32 nameKey => address) public nameOwner;
 
-    event Posted(uint256 indexed id, address indexed caller, address indexed feed, uint64 expiry, uint128 price, uint128 bond);
+    event Posted(uint256 indexed id, address indexed caller, address indexed token, uint64 expiry, uint128 price, uint128 bond);
     event Bought(uint256 indexed id, address indexed buyer);
     event Settling(uint256 indexed id, int256 entryPrice, int256 exitPrice, ebool right);
     event Revealed(uint256 indexed id, bool up, uint16 moveBps);
@@ -93,7 +90,7 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
     event PaymentHeld(address indexed account, uint256 amount);
     event NameSet(address indexed account, string name);
 
-    error UnknownFeed();
+    error NoToken();
     error BadExpiry();
     error ZeroPrice();
     error WrongAmount(uint256 expected);
@@ -114,10 +111,10 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
     error BadName();
     error NameTaken();
 
-    constructor(address treasury_, uint128 minBond_, IFeedRegistry registry_) {
+    constructor(address treasury_, uint128 minBond_, IPriceBook priceBook_) {
         treasury = treasury_;
         minBond = minBond_;
-        registry = registry_;
+        priceBook = priceBook_;
     }
 
     // ------------------------------------------------------------------ profile
@@ -137,22 +134,22 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
 
     // ------------------------------------------------------------------ caller
 
-    /// @notice Post a call. `up` and `moveBps` come encrypted with one input proof; the price feed, expiry and price
-    ///         are public. Send the bond with the call: max(price, minBond).
+    /// @notice Post a call on a token (its BNB Chain mainnet address). `up` and `moveBps` come encrypted with one input
+    ///         proof; the token, expiry and price are public. Send the bond with the call: max(price, minBond).
     function post(
-        address feed,
+        address token,
         uint64 expiry,
         uint128 price,
         externalEbool up,
         externalEuint16 moveBps,
         bytes calldata inputProof
     ) external payable returns (uint256 id) {
-        if (!registry.isFeed(feed)) revert UnknownFeed();
+        if (token == address(0)) revert NoToken();
         if (expiry < block.timestamp + MIN_DURATION || expiry > block.timestamp + MAX_DURATION) revert BadExpiry();
         if (price == 0) revert ZeroPrice();
         uint128 bond = price > minBond ? price : minBond;
         if (msg.value != bond) revert WrongAmount(bond);
-        uint64 until = runningUntil[msg.sender][feed];
+        uint64 until = runningUntil[msg.sender][token];
         if (block.timestamp < until) revert CallRunning(until);
 
         ebool eUp = FHE.fromExternal(up, inputProof);
@@ -165,16 +162,16 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
         id = _calls.length;
         Call storage c = _calls.push();
         c.caller = msg.sender;
-        c.feed = feed;
+        c.token = token;
         c.postedAt = uint64(block.timestamp);
         c.expiry = expiry;
         c.price = price;
         c.bond = bond;
         c.up = eUp;
         c.moveBps = eMove;
-        runningUntil[msg.sender][feed] = expiry;
+        runningUntil[msg.sender][token] = expiry;
         _records[msg.sender].posted += 1;
-        emit Posted(id, msg.sender, feed, expiry, price, bond);
+        emit Posted(id, msg.sender, token, expiry, price, bond);
     }
 
     // ------------------------------------------------------------------ buyer
@@ -224,8 +221,8 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
         if (c.status != Status.Open) revert NotOpen();
         if (block.timestamp <= c.expiry) revert NotExpired();
 
-        (int256 entry, uint256 entryAt) = _firstRoundAfter(c.feed, entryRound, c.postedAt);
-        (int256 exit, uint256 exitAt) = _firstRoundAfter(c.feed, exitRound, c.expiry);
+        (int256 entry, uint256 entryAt) = _firstRoundAfter(c.token, entryRound, c.postedAt);
+        (int256 exit, uint256 exitAt) = _firstRoundAfter(c.token, exitRound, c.expiry);
         bool stale = entryAt > c.postedAt + MAX_ROUND_DELAY ||
             entryAt >= c.expiry ||
             exitAt > c.expiry + MAX_ROUND_DELAY ||
@@ -301,7 +298,7 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
         Call storage c = _calls[id];
         if (c.status != Status.Open) revert NotOpen();
         if (block.timestamp <= uint256(c.expiry) + MAX_ROUND_DELAY) revert NotExpired();
-        (, , , uint256 latestAt, ) = IAggregatorV3(c.feed).latestRoundData();
+        (, , , uint256 latestAt, ) = priceBook.latestRoundData(c.token);
         if (latestAt > c.expiry) revert PriceAvailable();
         _void(id, c);
     }
@@ -368,13 +365,13 @@ contract SealedCalls is ZamaMultiChainConfig, ReentrancyGuard {
     }
 
     /// @dev Returns the answer of `roundId` after checking it is the first round updated strictly after `t`.
-    function _firstRoundAfter(address feed, uint80 roundId, uint256 t) private view returns (int256, uint256) {
-        (, int256 answer, , uint256 updatedAt, ) = IAggregatorV3(feed).getRoundData(roundId);
+    function _firstRoundAfter(address token, uint80 roundId, uint256 t) private view returns (int256, uint256) {
+        (, int256 answer, , uint256 updatedAt, ) = priceBook.getRoundData(token, roundId);
         if (updatedAt <= t) revert BadRound();
         // The first round has no predecessor (on a Chainlink proxy: the first round of a phase); any other round's
         // predecessor must be at or before t.
         if (uint64(roundId) > 1) {
-            (, , , uint256 prevAt, ) = IAggregatorV3(feed).getRoundData(roundId - 1);
+            (, , , uint256 prevAt, ) = priceBook.getRoundData(token, roundId - 1);
             if (prevAt > t) revert BadRound();
         }
         return (answer, updatedAt);

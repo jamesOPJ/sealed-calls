@@ -8,13 +8,10 @@ Live demo: https://sealed-calls.kubrai.xyz (calls on BNB Chain testnet; token pr
 
 | Contract (BNB Chain testnet) | Address |
 |---|---|
-| SealedCalls | [`0x7aAb8EaF64c6ecD182D4C63b885d4dCa21D1b836`](https://testnet.bscscan.com/address/0x7aAb8EaF64c6ecD182D4C63b885d4dCa21D1b836) |
-| FeedRegistry | [`0xD6dAe9A2013d162A567F28bFC50A6342518663F2`](https://testnet.bscscan.com/address/0xD6dAe9A2013d162A567F28bFC50A6342518663F2) |
-| RelayFeed: BLIQ / BNB (bonding curve) | [`0xd07677822f2DBebA0259B5eB703403038Ad1502F`](https://testnet.bscscan.com/address/0xd07677822f2DBebA0259B5eB703403038Ad1502F) |
-| RelayFeed: TST / BNB (graduated to PancakeSwap) | [`0x53233C21346CBbacA00358Eb2a23C5F994266ac5`](https://testnet.bscscan.com/address/0x53233C21346CBbacA00358Eb2a23C5F994266ac5) |
-| RelayFeed: 太羊 / USDT | [`0x10b51326778F064D9CeFce2af7703776639340dF`](https://testnet.bscscan.com/address/0x10b51326778F064D9CeFce2af7703776639340dF) |
+| SealedCalls | [`0x551E8b273f50984Ca4dbD56FCd404214a3423514`](https://testnet.bscscan.com/address/0x551E8b273f50984Ca4dbD56FCd404214a3423514) |
+| PriceBook (relayed Four.meme prices, any token) | [`0x2069800F1AE20E4cba1f06cb7b6d168067fA76b8`](https://testnet.bscscan.com/address/0x2069800F1AE20E4cba1f06cb7b6d168067fA76b8) |
 
-SealedCalls and FeedRegistry are verified on Sourcify ([SealedCalls](https://sourcify.dev/server/repo-ui/97/0x7aAb8EaF64c6ecD182D4C63b885d4dCa21D1b836), [FeedRegistry](https://sourcify.dev/server/repo-ui/97/0xD6dAe9A2013d162A567F28bFC50A6342518663F2)). The price relay is `0x35cA…B2bd`, the 10% fee goes to `0xCF9E…66dc`; neither is the deployer.
+Both are verified on Sourcify ([SealedCalls](https://sourcify.dev/server/repo-ui/97/0x551E8b273f50984Ca4dbD56FCd404214a3423514), [PriceBook](https://sourcify.dev/server/repo-ui/97/0x2069800F1AE20E4cba1f06cb7b6d168067fA76b8)). The price relay is `0x4c8E…D865`, the 10% fee goes to `0xCF9E…66dc`; neither is the deployer.
 
 ## Why people pay for calls instead of copy trading
 
@@ -37,12 +34,12 @@ A keeper (`scripts/keeper.mjs`) settles, finalizes and refunds; it only calls pu
 
 ## Where prices come from (the one trusted part)
 
-Four.meme runs on BNB Chain mainnet. Zama's protocol on BNB Chain runs on testnet only for now, so the contract cannot read mainnet directly. A price relay (`scripts/relay.mjs`) copies each token's mainnet price into a `RelayFeed` contract on testnet:
+Four.meme runs on BNB Chain mainnet. Zama's protocol on BNB Chain runs on testnet only for now, so the contract cannot read mainnet directly. A price relay (`scripts/relay.mjs`) copies a token's mainnet price into one `PriceBook` contract on testnet, keyed by the token's mainnet address:
 
 - **Source.** Four.meme's own helper contract (`getTokenInfo`): the bonding-curve price while the token is on the curve; once it has graduated, the deepest PancakeSwap pool against its quote currency (V2 pair or V3 pool). Prices are in the token's quote currency: BNB for most tokens, USDT for some.
 - **Checkable.** Every round stores the mainnet block it was read at (`sourceBlockOf`). Anyone can re-read that block and compare.
-- **No timing choice.** For every token with a running call, the relay pushes every 5 minutes on a fixed schedule; it does not push on demand, so it does not pick the moment that decides a call.
-- **Open listing.** Anyone can call `FeedRegistry.requestFeed(token)`. The relay checks on mainnet that it is a Four.meme token and creates its feed. The page does this from a pasted token address.
+- **Two prices per call, by a fixed rule.** A call is judged on the first price after it was posted and the first after it ended, so the relay pushes exactly then: within one loop (about 15 seconds) of a post and of an end. It has no other trigger, so it does not pick the moment that decides a call. All tokens due in a loop go in one transaction, read at one mainnet block.
+- **Any token, nothing to add first.** A caller can call any token address. The relay prices it only if Four.meme's helper on mainnet knows it; a token it never prices has no rounds, and its calls are voided and refunded after 2 hours. Tokens without a running call cost nothing.
 
 What you trust: that the relay copies honestly and keeps running. If it stops, calls void after 2 hours and everyone is refunded. It cannot read any call or touch any money.
 
@@ -86,12 +83,12 @@ After unlocking an up call on a token still on its bonding curve and priced in B
 
 ## Tested
 
-- **Contract tests**: 18 tests on Hardhat with the FHEVM mock (`npx hardhat test test/SealedCalls.ts`), with the production optimizer settings. They cover: only the relayer creates feeds and pushes prices, and calls only on registered feeds; only the caller and paying buyers can decrypt; the 1% floor; exact bond and price; right, wrong and down calls; judged only at the end (a price that passed the target and fell back is wrong); the settlement rounds must be the first after posting and after the end; forged results and result-only proofs refused; the call published at settlement; stale or missing prices void the call, and a void call is published once; a hostile caller or buyer contract cannot block settlement or refunds and settling stays under 500k gas; unique names; one running call per token; bad parameters; an input proof bound to the caller.
-- **The tests catch what they claim**: `npm run mutate` (`scripts/mutation-check.mjs`) removes each of 35 guards from the contracts in turn, on a copy, and checks that a test fails each time: 35 of 35.
-- **On BNB Chain testnet**, from the web page in headless Chrome with test wallets (`web/e2e/browser-e2e.cjs`): the relay created feeds for three Four.meme tokens ([BLIQ](https://testnet.bscscan.com/tx/0x23dc609e1fbbfb4c3be6b4fc056dff009fbc9ad2c7735b3b0de6920619617a75), [TST](https://testnet.bscscan.com/tx/0x99bfd626bece6cb31929e5ee452572f42376ecaf0838855e45244c03b39af5fc), [太羊](https://testnet.bscscan.com/tx/0x098c756561ba006fc5dc41182b95270740a6a46aac42f57e4a7fe553a1feac0e)) and pushed their mainnet prices (for example [BLIQ at mainnet block 140218871](https://testnet.bscscan.com/tx/0x8e03b162842553ea822dd98089312d6b91fe1601589cee848daeaf8e06ce3d90)); callers posted encrypted calls ([`0x8d65…fbde`](https://testnet.bscscan.com/tx/0x8d653e1e46bd21668cbff01ab8a63a9b606c1243278f1c9499095741b2f1fbde), [`0xcafe…7434`](https://testnet.bscscan.com/tx/0xcafedaf910c7073e79ac7c1b56343eefc42a0ab2273767be0dbc3d6d85517434), [`0x44a0…57f9`](https://testnet.bscscan.com/tx/0x44a00d8e32093977a8e3d029baa19bcb580eeebc3fae137bcd4bbbc706fa57f9), [`0xa093…0735`](https://testnet.bscscan.com/tx/0xa093a1c96d19cbf94040584852111965fd9441915f88128149901b1ecdda0735)); another wallet paid and decrypted ([`0xf0f0…efa6`](https://testnet.bscscan.com/tx/0xf0f02b4294d5a6ce1964a8d6b52ecfa74d762fc99f543cae05a4c46d51c4efa6), [`0x0aec…352f`](https://testnet.bscscan.com/tx/0x0aeca8b7cdbe682a9072f4a60c972d063b8652ad7a97ccfd9b8266232b87352f)).
-- **Prices checked against mainnet**: the relayed BLIQ and 太羊 prices equal Four.meme's `lastPrice`; TST (graduated, read from its PancakeSwap V3 pool) is within 0.4% of its V2 pair.
+- **Contract tests**: 19 tests on Hardhat with the FHEVM mock (`npx hardhat test test/SealedCalls.ts`), with the production optimizer settings. They cover: only the relayer pushes prices, each round keeps its mainnet block; any token can be called, and one the relay never prices is voided and refunded; only the caller and paying buyers can decrypt; the 1% floor; exact bond and price; right, wrong and down calls; judged only at the end (a price that passed the target and fell back is wrong); the settlement rounds must be the first after posting and after the end; forged results and result-only proofs refused; the call published at settlement; stale or missing prices void the call, and a void call is published once; a hostile caller or buyer contract cannot block settlement or refunds and settling stays under 500k gas; unique names; one running call per token; bad parameters; an input proof bound to the caller.
+- **The tests catch what they claim**: `npm run mutate` (`scripts/mutation-check.mjs`) removes each of 36 guards from the contracts in turn, on a copy, and checks that a test fails each time: 36 of 36.
+- **On BNB Chain testnet**, from the web page in headless Chrome with test wallets (`web/e2e/browser-e2e.cjs`): a caller pasted the address of a Four.meme token nobody had called before and posted an encrypted call on it ([`0xebca…b7c6`](https://testnet.bscscan.com/tx/0xebcae3c71de9e593b8a735405e98ff7021b60a80f6864224f5d0246d1479b7c6)); the relay pushed its start price 5 seconds later ([mainnet block 140228600](https://testnet.bscscan.com/tx/0x6f74de453e2a99309debcfb2534ec74b04d9457b4adbe1913734871273aee086)); another wallet paid and decrypted it ([`0xa81e…7e78`](https://testnet.bscscan.com/tx/0xa81ea7ffc146b53f029cd9348a47d5b1870a7619afdf0704d6d1810b57a67e78)).
+- **Prices checked against mainnet**: the relayed prices equal Four.meme's `lastPrice` at the recorded mainnet block (checked for 币安股票 and 太羊); a graduated token (TST, read from its PancakeSwap V3 pool) was within 0.4% of its V2 pair.
 - **Trade button**: the Four.meme buy was simulated on mainnet with `eth_call` (0.01 BNB → about 754,000 BLIQ, 1% Four.meme fee); no real buy was sent by us.
-- **Earlier versions on testnet** (kept for their on-chain history): [`0x9E81…2D9E`](https://testnet.bscscan.com/address/0x9E81A4f199f8504e00BEc613cdeCdA1bE9692D9E) (major coins, test USDC), [`0x06C3…339B`](https://testnet.bscscan.com/address/0x06C31a98DA530d251AD3C1325179754EEB46339B) and [`0x9E3A…6aD5`](https://testnet.bscscan.com/address/0x9E3A57e019Fbe942973BA47EE469a795e20f6aD5) (major coins in BNB). Each ran the full cycle on-chain, for example on `0x9E81…`: [settle](https://testnet.bscscan.com/tx/0x330bb6372096eeecdda90619934bc91bce1dbe9c7ebb67eecf6c8788c812079e), [finalize with KMS signatures](https://testnet.bscscan.com/tx/0x2335e31d531f443668a6c7be5f7c83e74a24f07f1fdff02f6d72f2ae078af036), [refund](https://testnet.bscscan.com/tx/0x36f8a96866f755689be2190f755699241459e9a4e5a7981c67a06997c6346a2f).
+- **Earlier versions on testnet** (kept for their on-chain history): [`0x9E81…2D9E`](https://testnet.bscscan.com/address/0x9E81A4f199f8504e00BEc613cdeCdA1bE9692D9E) (major coins, test USDC), [`0x06C3…339B`](https://testnet.bscscan.com/address/0x06C31a98DA530d251AD3C1325179754EEB46339B) and [`0x9E3A…6aD5`](https://testnet.bscscan.com/address/0x9E3A57e019Fbe942973BA47EE469a795e20f6aD5) (major coins in BNB), [`0x7aAb…b836`](https://testnet.bscscan.com/address/0x7aAb8EaF64c6ecD182D4C63b885d4dCa21D1b836) (Four.meme tokens with one feed contract per token, added on request). Each ran the full cycle on-chain, for example on `0x9E81…`: [settle](https://testnet.bscscan.com/tx/0x330bb6372096eeecdda90619934bc91bce1dbe9c7ebb67eecf6c8788c812079e), [finalize with KMS signatures](https://testnet.bscscan.com/tx/0x2335e31d531f443668a6c7be5f7c83e74a24f07f1fdff02f6d72f2ae078af036), [refund](https://testnet.bscscan.com/tx/0x36f8a96866f755689be2190f755699241459e9a4e5a7981c67a06997c6346a2f).
 
 ## Run it
 
@@ -102,10 +99,11 @@ npm install
 npx hardhat test test/SealedCalls.ts     # contract tests on the FHEVM mock
 npm run mutate                           # remove each guard in turn; every one must make a test fail
 
-# deploy to BNB Chain testnet (set the relayer and treasury addresses in ignition/modules/SealedCalls.ts)
+# deploy to BNB Chain testnet (the relayer address goes in ignition/parameters.book.json)
 npx hardhat keystore set BSC_TESTNET_RPC_URL       # or export them as environment variables
 npx hardhat keystore set BSC_TESTNET_PRIVATE_KEY
-npx hardhat ignition deploy --network bscTestnet ignition/modules/SealedCalls.ts
+npx hardhat ignition deploy --network bscTestnet --build-profile production \
+  --parameters ignition/parameters.book.json ignition/modules/SealedCalls.ts
 
 # price relay (the relayer key) and keeper (any funded testnet key); each file contains <NAME>=0x...
 RELAYER_KEY_FILE=relay.env RELAYER_KEY_NAME=PRIVATE_KEY START_BLOCK=<deploy block> node scripts/relay.mjs
@@ -113,8 +111,8 @@ KEEPER_KEY_FILE=keeper.env START_BLOCK=<deploy block> node scripts/keeper.mjs
 
 # web demo (needs the compiled artifacts from `npx hardhat build`)
 cd web && npm install && npx vite build
-MARKET_ADDRESS=0x7aAb8EaF64c6ecD182D4C63b885d4dCa21D1b836 REGISTRY_ADDRESS=0xD6dAe9A2013d162A567F28bFC50A6342518663F2 \
-  START_BLOCK=149345570 node server.mjs   # http://127.0.0.1:5058
+MARKET_ADDRESS=0x551E8b273f50984Ca4dbD56FCd404214a3423514 PRICEBOOK_ADDRESS=0x2069800F1AE20E4cba1f06cb7b6d168067fA76b8 \
+  START_BLOCK=149355760 node server.mjs   # http://127.0.0.1:5058
 ```
 
 The page needs a browser wallet with a little test BNB to post or unlock ([faucet](https://www.bnbchain.org/en/testnet-faucet)); without one it is read-only.
@@ -122,7 +120,7 @@ The page needs a browser wallet with a little test BNB to post or unlock ([fauce
 ## Limits
 
 - Calls and payments are on testnet with test BNB; only the trade button uses real BNB, on mainnet.
-- Prices are relayed (trusted relay, checkable against mainnet) and sampled every 5 minutes.
+- Prices are relayed (trusted relay, checkable against mainnet), twice per call: after the post and after the end.
 - A call is judged on the price at the end only, not on whether the target was reached before.
 - Encrypting a call takes 10 to 40 seconds in the browser; decrypting about 5 seconds; a result comes a few minutes after the end.
 - A caller can open several addresses; each has its own public record and each call costs a bond.
@@ -132,9 +130,9 @@ The page needs a browser wallet with a little test BNB to post or unlock ([fauce
 | File | Role |
 |---|---|
 | `contracts/SealedCalls.sol` | The market: names, post, buy, settle, finalize, refund, reveal, void, withdraw |
-| `contracts/feeds/FeedRegistry.sol`, `contracts/feeds/RelayFeed.sol` | Which tokens have a feed; the relayed price rounds, each with its mainnet block |
+| `contracts/feeds/PriceBook.sol` | Relayed price rounds per token, each with its mainnet block |
 | `test/SealedCalls.ts`, `contracts/test/Recipients.sol` | Tests, with a hostile recipient |
-| `scripts/relay.mjs` | Price relay from mainnet (Four.meme helper, PancakeSwap pools) |
+| `scripts/relay.mjs`, `scripts/fourmeme-price.mjs` | Price relay from mainnet (Four.meme helper, PancakeSwap pools) |
 | `scripts/keeper.mjs` | Settles, finalizes, refunds |
 | `scripts/mutation-check.mjs` | Removes each guard in turn and checks a test fails |
 | `ignition/` | Deployment module and the BNB Chain testnet deployment record |

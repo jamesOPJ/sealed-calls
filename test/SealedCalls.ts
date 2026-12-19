@@ -11,6 +11,8 @@ const HOUR = 3600n;
 const MIN_BOND = BNB(0.002);
 const BURN = getAddress('0x000000000000000000000000000000000000dEaD');
 const TOKEN = getAddress('0x00000000000000000000000000000000004c4444'); // a mainnet Four.meme token address
+const OTHER = getAddress('0x0000000000000000000000000000000000007777'); // a token the relay never prices
+const ZERO = getAddress('0x0000000000000000000000000000000000000000');
 const Status = { Open: 0, Settling: 1, Right: 2, Wrong: 3, Void: 4 } as const;
 
 void describe('SealedCalls', async function () {
@@ -24,12 +26,10 @@ void describe('SealedCalls', async function () {
     (typeof v === 'string' ? v : ((v as { bytes32Hex?: string }).bytes32Hex ?? (v as { handle?: string }).handle)) as Hex;
 
   async function setup() {
-    const registry = await viem.deployContract('FeedRegistry', [relayer.account.address]);
-    await registry.write.createFeed([TOKEN, 'MEME']);
-    const feed = await viem.getContractAt('RelayFeed', await registry.read.feedOf([TOKEN]));
-    const market = await viem.deployContract('SealedCalls', [treasury.account.address, MIN_BOND, registry.address]);
-    await feed.write.push([PRICE(600), 1n]); // a price from before any call
-    return { registry, feed, market };
+    const book = await viem.deployContract('PriceBook', [relayer.account.address]);
+    const market = await viem.deployContract('SealedCalls', [treasury.account.address, MIN_BOND, book.address]);
+    await book.write.push([[TOKEN], [PRICE(600)], 1n]); // a price from before any call
+    return { book, market };
   }
   type Ctx = Awaited<ReturnType<typeof setup>>;
   type PostedCall = { id: bigint; postedAt: bigint; expiry: bigint };
@@ -52,7 +52,7 @@ void describe('SealedCalls', async function () {
     const now = BigInt(await networkHelpers.time.latest());
     const expiry = now + hours * HOUR + 10n;
     const enc = await encryptCall(ctx.market.address, caller.account.address, up, moveBps);
-    await ctx.market.write.post([ctx.feed.address, expiry, price, enc.up, enc.move, enc.inputProof], {
+    await ctx.market.write.post([TOKEN, expiry, price, enc.up, enc.move, enc.inputProof], {
       account: caller.account,
       value: bondFor(price),
     });
@@ -65,8 +65,8 @@ void describe('SealedCalls', async function () {
   async function pushAt(ctx: Ctx, answer: number, at: bigint): Promise<bigint> {
     const now = BigInt(await networkHelpers.time.latest());
     if (at > now) await networkHelpers.time.increaseTo(at);
-    await ctx.feed.write.push([PRICE(answer), 1n]);
-    return ctx.feed.read.latestRound();
+    await ctx.book.write.push([[TOKEN], [PRICE(answer)], 1n]);
+    return ctx.book.read.latestRound([TOKEN]);
   }
 
   // Start round 5 minutes after posting, end round 5 minutes after expiry, then settle.
@@ -97,34 +97,42 @@ void describe('SealedCalls', async function () {
 
   // ---------------------------------------------------------------- price feeds
 
-  void it('only the relayer creates feeds and pushes prices; calls only on registered feeds', async function () {
+  void it('only the relayer pushes prices; rounds keep their mainnet block and cannot be read past the end', async function () {
     const ctx = await setup();
-    assert.equal(await ctx.registry.read.isFeed([ctx.feed.address]), true);
-    assert.equal(await ctx.feed.read.token(), TOKEN);
-    await assert.rejects(ctx.registry.write.createFeed([TOKEN, 'AGAIN'])); // one feed per token
-    await assert.rejects(ctx.registry.write.createFeed([BURN, 'X'], { account: outsider.account }));
-    await assert.rejects(ctx.feed.write.push([PRICE(1), 1n], { account: outsider.account }));
-    await assert.rejects(ctx.feed.write.push([0n, 1n])); // no zero or negative prices
-    await assert.rejects(ctx.registry.write.requestFeed([TOKEN], { account: outsider.account })); // already exists
-    await ctx.registry.write.requestFeed([BURN], { account: outsider.account }); // anyone can ask for a new token
-
-    // A feed made outside the registry is not accepted, even with the same interface.
-    const stray = await viem.deployContract('RelayFeed', [relayer.account.address, TOKEN, 'MEME']);
-    await stray.write.push([PRICE(600), 1n]);
-    const now = BigInt(await networkHelpers.time.latest());
-    const enc = await encryptCall(ctx.market.address, caller.account.address, true, 200);
-    await assert.rejects(
-      ctx.market.write.post([stray.address, now + 2n * HOUR, BNB(0.01), enc.up, enc.move, enc.inputProof], { account: caller.account, value: BNB(0.01) }),
-    );
-
-    // Rounds are numbered from 1, keep the mainnet block they were read at, and cannot be read past the end.
-    const [id, answer] = await ctx.feed.read.latestRoundData();
+    await assert.rejects(ctx.book.write.push([[TOKEN], [PRICE(1)], 1n], { account: outsider.account }));
+    await assert.rejects(ctx.book.write.push([[TOKEN], [0n], 1n])); // no zero or negative prices
+    await assert.rejects(ctx.book.write.push([[TOKEN, OTHER], [PRICE(1)], 1n])); // one price per token
+    await assert.rejects(ctx.book.write.push([[TOKEN], [PRICE(1), PRICE(2)], 1n])); // and no extra prices dropped silently
+    const [id, answer] = await ctx.book.read.latestRoundData([TOKEN]);
     assert.equal(id, 1n);
     assert.equal(answer, PRICE(600));
-    await ctx.feed.write.push([PRICE(601), 48_000_000n]);
-    assert.equal(await ctx.feed.read.sourceBlockOf([2n]), 48_000_000n);
-    await assert.rejects(ctx.feed.read.getRoundData([3n]));
-    await assert.rejects(ctx.feed.read.getRoundData([0n]));
+    await ctx.book.write.push([[TOKEN, OTHER], [PRICE(601), PRICE(5)], 48_000_000n]); // several tokens, one mainnet block
+    assert.equal(await ctx.book.read.sourceBlockOf([TOKEN, 2n]), 48_000_000n);
+    assert.equal((await ctx.book.read.getRoundData([OTHER, 1n]))[1], PRICE(5));
+    await assert.rejects(ctx.book.read.getRoundData([TOKEN, 3n]));
+    await assert.rejects(ctx.book.read.getRoundData([TOKEN, 0n]));
+    assert.deepEqual(await ctx.book.read.latestRoundData([BURN]), [0n, 0n, 0n, 0n, 0n]); // never priced
+  });
+
+  void it('any token can be called; one the relay never prices is voided and refunded', async function () {
+    const ctx = await setup();
+    const now = BigInt(await networkHelpers.time.latest());
+    const expiry = now + 2n * HOUR;
+    const enc = await encryptCall(ctx.market.address, caller.account.address, true, 300);
+    await ctx.market.write.post([OTHER, expiry, BNB(0.01), enc.up, enc.move, enc.inputProof], { account: caller.account, value: BNB(0.01) });
+    await ctx.market.write.buy([0n], { account: buyerA.account, value: BNB(0.01) });
+    await networkHelpers.time.increaseTo(expiry + 2n * HOUR + 1n);
+    const callerBefore = await balance(caller.account.address);
+    await ctx.market.write.voidWithoutPrice([0n]);
+    assert.equal((await ctx.market.read.getCall([0n])).status, Status.Void);
+    assert.equal(await balance(caller.account.address), callerBefore + BNB(0.01));
+    await ctx.market.write.refund([0n, buyerA.account.address]);
+    assert.equal(await balance(ctx.market.address), 0n);
+    const enc2 = await encryptCall(ctx.market.address, caller.account.address, true, 300);
+    const later = BigInt(await networkHelpers.time.latest()) + 2n * HOUR;
+    await assert.rejects(
+      ctx.market.write.post([ZERO, later, BNB(0.01), enc2.up, enc2.move, enc2.inputProof], { account: caller.account, value: BNB(0.01) }),
+    );
   });
 
   // ---------------------------------------------------------------- access
@@ -162,7 +170,7 @@ void describe('SealedCalls', async function () {
     const now = BigInt(await networkHelpers.time.latest());
     const enc = await encryptCall(ctx.market.address, caller.account.address, true, 200);
     const send = (value: bigint) =>
-      ctx.market.write.post([ctx.feed.address, now + 2n * HOUR, BNB(0.01), enc.up, enc.move, enc.inputProof], { account: caller.account, value });
+      ctx.market.write.post([TOKEN, now + 2n * HOUR, BNB(0.01), enc.up, enc.move, enc.inputProof], { account: caller.account, value });
     await assert.rejects(send(BNB(0.009)));
     await assert.rejects(send(BNB(0.011)));
     await send(BNB(0.01));
@@ -368,7 +376,7 @@ void describe('SealedCalls', async function () {
     const now = BigInt(await networkHelpers.time.latest());
     const expiry = now + 2n * HOUR;
     const enc = await encryptCall(ctx.market.address, hostileCaller.address, true, 200);
-    await hostileCaller.write.post([ctx.feed.address, expiry, BNB(0.01), enc.up, enc.move, enc.inputProof], { value: BNB(0.01) });
+    await hostileCaller.write.post([TOKEN, expiry, BNB(0.01), enc.up, enc.move, enc.inputProof], { value: BNB(0.01) });
     await hostileBuyer.write.buy([0n], { value: BNB(0.01) });
     await ctx.market.write.buy([0n], { account: buyerA.account, value: BNB(0.01) });
     await hostileCaller.write.setMode([2]); // burns all gas on receive
@@ -433,12 +441,11 @@ void describe('SealedCalls', async function () {
     const enc = await encryptCall(ctx.market.address, caller.account.address, true, 200);
     const args = (feed: Hex, expiry: bigint, price: bigint) =>
       ctx.market.write.post([feed, expiry, price, enc.up, enc.move, enc.inputProof], { account: caller.account, value: bondFor(price) });
-    await assert.rejects(args(outsider.account.address, now + 2n * HOUR, BNB(0.01)));
-    await assert.rejects(args(ctx.feed.address, now + HOUR - 60n, BNB(0.01)));
-    await assert.rejects(args(ctx.feed.address, now + 31n * 24n * HOUR, BNB(0.01)));
-    await assert.rejects(args(ctx.feed.address, now + 2n * HOUR, 0n));
+    await assert.rejects(args(TOKEN, now + HOUR - 60n, BNB(0.01)));
+    await assert.rejects(args(TOKEN, now + 31n * 24n * HOUR, BNB(0.01)));
+    await assert.rejects(args(TOKEN, now + 2n * HOUR, 0n));
     await assert.rejects(
-      ctx.market.write.post([ctx.feed.address, now + 2n * HOUR, BNB(0.01), enc.up, enc.move, enc.inputProof], {
+      ctx.market.write.post([TOKEN, now + 2n * HOUR, BNB(0.01), enc.up, enc.move, enc.inputProof], {
         account: outsider.account,
         value: BNB(0.01),
       }),

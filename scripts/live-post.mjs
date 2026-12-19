@@ -1,13 +1,12 @@
 // Live on BSC testnet: caller posts an encrypted call, a buyer pays and decrypts it, an outsider cannot.
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts"
 import { writeFileSync } from "node:fs"
-import { MARKET, REGISTRY, registryAbi, marketAbi, publicClient, walletFor, accountFor, getFhevm, handleOf, t, send, userDecrypt } from "./lib.mjs"
+import { MARKET, marketAbi, publicClient, walletFor, accountFor, getFhevm, handleOf, t, send, userDecrypt } from "./lib.mjs"
 
 const caller = accountFor("CALLER")
 const buyer = accountFor("BUYER")
-const token = process.env.TOKEN // a mainnet Four.meme token that already has a feed in the registry
+const token = process.env.TOKEN // a Four.meme token's BNB Chain mainnet address
 if (!token) throw new Error("Set TOKEN to a Four.meme token address")
-const feed = await publicClient.readContract({ address: REGISTRY, abi: registryAbi, functionName: "feedOf", args: [token] })
 const asset = token
 const up = (process.env.DIR || "up") === "up"
 const moveBps = Number(process.env.BPS || 150)
@@ -26,7 +25,7 @@ const block = await publicClient.getBlock()
 const expiry = block.timestamp + BigInt(Math.round(hours * 3600)) + 120n
 const posted = await send(walletFor(caller), {
   address: MARKET, abi: marketAbi, functionName: "post",
-  args: [feed, expiry, price, handleOf(encryptedValues[0]), handleOf(encryptedValues[1]), inputProof],
+  args: [token, expiry, price, handleOf(encryptedValues[0]), handleOf(encryptedValues[1]), inputProof],
   value: price > 2_000_000_000_000_000n ? price : 2_000_000_000_000_000n // bond = max(price, minBond)
 })
 const id = (await publicClient.readContract({ address: MARKET, abi: marketAbi, functionName: "callCount" })) - 1n

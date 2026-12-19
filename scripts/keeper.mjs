@@ -4,17 +4,13 @@
 // a void call, and refund for every buyer of a wrong or void call.
 import { readFileSync, writeFileSync, existsSync } from "node:fs"
 import { parseAbiItem } from "viem"
-import { MARKET, marketAbi, publicClient, walletFor, accountFor, getFhevm, send } from "./lib.mjs"
+import { MARKET, PRICEBOOK, marketAbi, priceBookAbi, publicClient, walletFor, accountFor, getFhevm, send } from "./lib.mjs"
 
 const START_BLOCK = BigInt(process.env.START_BLOCK || 0)
 const LOG_CHUNK = 5000n
 const STATE = new URL(`./keeper-state-${MARKET.toLowerCase()}.json`, import.meta.url)
 const MAX_ROUND_DELAY = 7200n
 const Status = ["Open", "Settling", "Right", "Wrong", "Void"]
-const feedAbi = [
-  parseAbiItem("function latestRoundData() view returns (uint80,int256,uint256,uint256,uint80)"),
-  parseAbiItem("function getRoundData(uint80) view returns (uint80,int256,uint256,uint256,uint80)")
-]
 const boughtEvent = parseAbiItem("event Bought(uint256 indexed id, address indexed buyer)")
 const heldEvent = parseAbiItem("event PaymentHeld(address indexed account, uint256 amount)")
 const keeper = accountFor("KEEPER")
@@ -23,46 +19,33 @@ const log = (...a) => console.log(new Date().toISOString(), ...a)
 
 const state = existsSync(STATE) ? JSON.parse(readFileSync(STATE)) : { cursor: String(START_BLOCK), buyers: {} }
 const save = () => writeFileSync(STATE, JSON.stringify({ ...state, done: [...done] }, null, 1))
-const MASK = (1n << 64n) - 1n
 
-// ---------------------------------------------------------------- Chainlink rounds, cached per feed
+// ---------------------------------------------------------------- price rounds, cached per token
 
-const roundCache = new Map() // feed -> Map(roundId -> { price, at })
+const roundCache = new Map() // token -> Map(roundId -> updatedAt); rounds never change once pushed
 
-async function roundsBetween(feed, fromId, toId) {
-  let m = roundCache.get(feed)
-  if (!m) roundCache.set(feed, (m = new Map()))
-  const missing = []
-  for (let r = fromId; r <= toId; r++) if (!m.has(r)) missing.push(r)
-  for (let i = 0; i < missing.length; i += 100) {
-    const batch = missing.slice(i, i + 100)
-    const res = await publicClient.multicall({ contracts: batch.map((r) => ({ address: feed, abi: feedAbi, functionName: "getRoundData", args: [r] })), allowFailure: true })
-    batch.forEach((r, k) => res[k].status === "success" && m.set(r, { price: res[k].result[1], at: res[k].result[3] }))
+async function roundAt(token, id) {
+  let m = roundCache.get(token)
+  if (!m) roundCache.set(token, (m = new Map()))
+  if (!m.has(id)) {
+    const r = await publicClient.readContract({ address: PRICEBOOK, abi: priceBookAbi, functionName: "getRoundData", args: [token, id] })
+    m.set(id, r[3])
   }
-  const out = []
-  for (let r = fromId; r <= toId; r++) if (m.has(r)) out.push({ id: r, ...m.get(r) })
-  return out
+  return m.get(id)
 }
 
-async function latestRound(feed) {
-  const l = await publicClient.readContract({ address: feed, abi: feedAbi, functionName: "latestRoundData" })
-  return { id: l[0], at: l[3] }
-}
-
-// First round of the feed's current phase updated strictly after t, or null if none yet.
-async function firstRoundAfter(feed, t) {
-  const latest = await latestRound(feed)
-  if (latest.at <= t) return null
-  const phase = latest.id >> 64n
+// First round of the token updated strictly after t, or null if none yet. Round ids are 1..latest, in time order.
+async function firstRoundAfter(token, t) {
+  const latest = await publicClient.readContract({ address: PRICEBOOK, abi: priceBookAbi, functionName: "latestRoundData", args: [token] })
+  if (latest[0] === 0n || latest[3] <= t) return null
   let lo = 1n
-  let hi = latest.id & MASK
+  let hi = latest[0]
   while (lo < hi) {
     const mid = (lo + hi) / 2n
-    const [r] = await roundsBetween(feed, (phase << 64n) | mid, (phase << 64n) | mid)
-    if (r && r.at > t) hi = mid
+    if ((await roundAt(token, mid)) > t) hi = mid
     else lo = mid + 1n
   }
-  return (phase << 64n) | lo
+  return lo
 }
 
 // ---------------------------------------------------------------- events
@@ -106,12 +89,12 @@ async function tick() {
     const status = Status[c.status]
     try {
       if (status === "Open" && now > c.expiry) {
-        const exitRound = await firstRoundAfter(c.feed, c.expiry)
+        const exitRound = await firstRoundAfter(c.token, c.expiry)
         if (!exitRound) {
           if (now > c.expiry + MAX_ROUND_DELAY) log(id, "voidWithoutPrice", (await send(wallet, { address: MARKET, abi: marketAbi, functionName: "voidWithoutPrice", args: [id] })).hash)
           continue
         }
-        const entryRound = await firstRoundAfter(c.feed, c.postedAt)
+        const entryRound = await firstRoundAfter(c.token, c.postedAt)
         const r = await send(wallet, { address: MARKET, abi: marketAbi, functionName: "settle", args: [id, entryRound, exitRound] })
         log(id, "settle", r.hash, "gas", r.gasUsed)
       } else if (status === "Settling") {

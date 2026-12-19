@@ -1,11 +1,9 @@
 import { createPublicClient, createWalletClient, custom, http, formatEther, parseEther, keccak256, toBytes, isAddress, parseAbi, BaseError, ContractFunctionRevertedError } from "viem"
 import { bscTestnet as chain, bsc, sepolia as viemSepolia } from "viem/chains"
 import artifact from "../../artifacts/contracts/SealedCalls.sol/SealedCalls.json"
-import registryArtifact from "../../artifacts/contracts/feeds/FeedRegistry.sol/FeedRegistry.json"
 import { RPC, SEPOLIA_RPC, EXPLORER, SOURCIFY, REPO, FAUCET, MIN_BOND_BNB, MAINNET_RPC, MAINNET_EXPLORER, FOURMEME_HELPER3, fourMemeTokenUrl, pancakeSwapUrl } from "./config.js"
 
 const abi = artifact.abi
-const registryAbi = registryArtifact.abi
 const helperAbi = parseAbi([
   "function tryBuy(address token, uint256 amount, uint256 funds) view returns (address tokenManager, address quote, uint256 estimatedAmount, uint256 estimatedCost, uint256 estimatedFee, uint256 amountMsgValue, uint256 amountApproval, uint256 amountFunds)"
 ])
@@ -22,14 +20,14 @@ const ZERO = "0x0000000000000000000000000000000000000000"
 const S = {
   summary: null,
   market: null,
-  registry: null,
+  priceBook: null,
   account: null,
   balance: null,
   myName: "",
   owed: 0n,
   bought: new Set(), // paid in this session, before the server has indexed it
   decrypted: new Map(), // call id -> { up, moveBps } read by this wallet
-  calls: { status: "open", feed: "all", sort: "ending", q: "", items: [], total: 0 },
+  calls: { status: "open", token: "all", sort: "ending", q: "", items: [], total: 0 },
   callers: { min: 0, sort: "rank", q: "", items: [], total: 0 },
   profile: { address: null, status: "open", items: [], total: 0, info: null, streak: [] },
   form: { token: null, up: true, hours: 24 }
@@ -70,7 +68,6 @@ function avatar(addr, name, cls = "") {
 }
 const isLive = (c) => c.status === "Open" && c.expiry > now()
 const startOf = (c) => c.entryPrice ?? c.startPreview ?? null
-const tokenOf = (feed) => S.summary?.tokens.find((t) => same(t.feed, feed))
 
 function errText(e) {
   if (e instanceof BaseError) {
@@ -84,8 +81,7 @@ function errText(e) {
       NameTaken: "Someone already uses that name.",
       BadName: "Names are 3 to 32 characters: letters, digits, _ - . or non-English characters, no spaces.",
       WrongAmount: "The amount sent does not match the price. Reload the page and try again.",
-      UnknownFeed: "This token has no price feed yet.",
-      FeedExists: "This token already has a price feed."
+      NoToken: "Pick a token first."
     }[name]
     if (friendly) return friendly
     if (name) return `The contract refused: ${name}`
@@ -112,7 +108,7 @@ async function api(path, params = {}) {
   const d = await r.json()
   if (!r.ok) throw new Error(d.error || r.status)
   S.market = d.market
-  S.registry = d.registry
+  S.priceBook = d.priceBook
   return d
 }
 
@@ -137,7 +133,7 @@ async function loadCalls({ more = false, keep = false } = {}) {
   const limit = keep ? Math.max(PAGE, v.items.length) : PAGE
   const d = await api("/api/calls", {
     status: v.status === "mine" ? "all" : v.status,
-    feed: v.feed === "all" ? undefined : v.feed,
+    token: v.token === "all" ? undefined : v.token,
     sort: v.sort,
     q: v.q,
     mine: v.status === "mine" ? viewer() : undefined,
@@ -395,8 +391,8 @@ const SORTS = {
 
 function renderTokenFilter() {
   const sel = $("cAsset")
-  const cur = S.calls.feed
-  sel.innerHTML = `<option value="all">All tokens</option>` + S.summary.tokens.map((t) => `<option value="${t.feed}" ${same(t.feed, cur) ? "selected" : ""}>${esc(t.symbol)}${t.openCalls ? ` (${t.openCalls})` : ""}</option>`).join("")
+  const cur = S.calls.token
+  sel.innerHTML = `<option value="all">All tokens</option>` + S.summary.tokens.map((t) => `<option value="${t.token}" ${same(t.token, cur) ? "selected" : ""}>${esc(t.symbol)}${t.openCalls ? ` (${t.openCalls})` : ""}</option>`).join("")
 }
 
 function renderCalls() {
@@ -406,7 +402,7 @@ function renderCalls() {
   if (!opts.some(([k]) => k === v.sort)) v.sort = opts[0][0]
   $("cSort").innerHTML = opts.map(([k, l]) => `<option value="${k}" ${k === v.sort ? "selected" : ""}>${l}</option>`).join("")
   const emptyText = {
-    open: v.q || v.feed !== "all" ? "No open calls match." : "No open calls right now. Look at ended ones, or post the first.",
+    open: v.q || v.token !== "all" ? "No open calls match." : "No open calls right now. Look at ended ones, or post the first.",
     ended: "Nothing has ended yet.",
     mine: S.account ? "You have not posted or unlocked any call yet." : "Connect your wallet to see your calls.",
     all: "No calls match."
@@ -486,52 +482,32 @@ async function searchTokens() {
   const q = $("fTokenSearch").value.trim()
   const box = $("fTokenResults")
   const list = S.summary.tokens.filter((t) => !q || t.symbol.toLowerCase().includes(q.toLowerCase()) || (t.name || "").toLowerCase().includes(q.toLowerCase()) || t.token.toLowerCase().startsWith(q.toLowerCase()))
-  let html = list.slice(0, 8).map((t) => `<button type="button" class="token-opt" data-feed="${t.feed}"><b>${esc(t.symbol)}</b> <span>/ ${esc(t.quoteSymbol)}</span> <small>${esc(t.name || "")} · now ${priceText(t.price, t.quoteSymbol)}${t.openCalls ? ` · ${t.openCalls} open` : ""}</small></button>`).join("")
+  let html = list.slice(0, 8).map((t) => `<button type="button" class="token-opt" data-token="${t.token}"><b>${esc(t.symbol)}</b> <span>/ ${esc(t.quoteSymbol)}</span> <small>${esc(t.name || "")} · now ${priceText(t.price, t.quoteSymbol)}${t.openCalls ? ` · ${t.openCalls} open` : ""}</small></button>`).join("")
+  let pasted = null
   if (isAddress(q) && !list.some((t) => same(t.token, q))) {
-    html = `<div class="msg">Checking this address on Four.meme…</div>`
-    box.innerHTML = html
+    box.innerHTML = `<div class="msg">Checking this address on Four.meme…</div>`
     try {
       const d = await api(`/api/token/${q}`)
       if ($("fTokenSearch").value.trim() !== q) return
-      if (!d.fourMeme) html = `<div class="msg bad">This is not a Four.meme token on BNB Chain mainnet.</div>`
-      else if (d.feed) html = `<div class="msg">It has a feed; reload the page to see it.</div>`
-      else html = `<div class="add-token"><div><b>${esc(d.fourMeme.symbol)}</b> <span>/ ${esc(d.fourMeme.quoteSymbol)}</span> <small>${esc(d.fourMeme.name)}${d.fourMeme.graduated ? " · on PancakeSwap" : " · on the bonding curve"}</small></div><button type="button" class="primary" id="addToken">Add this token</button><p class="msg">Asks the price relay to start a feed for it (one small testnet transaction). It appears here within about a minute.</p></div>`
+      if (!d.fourMeme) html = `<div class="msg bad">This is not a Four.meme token on BNB Chain mainnet, so the price relay will not price it.</div>`
+      else {
+        pasted = { token: q, symbol: d.fourMeme.symbol, name: d.fourMeme.name, quoteSymbol: d.fourMeme.quoteSymbol, graduated: d.fourMeme.graduated, price: d.price, openCalls: d.openCalls }
+        html = `<button type="button" class="token-opt" data-token="${q}"><b>${esc(pasted.symbol)}</b> <span>/ ${esc(pasted.quoteSymbol)}</span> <small>${esc(pasted.name)} · ${pasted.graduated ? "on PancakeSwap" : "on the bonding curve"} · now ${priceText(pasted.price, pasted.quoteSymbol)}</small></button>`
+      }
     } catch (e) {
       html = `<div class="msg bad">${esc(e.message)}</div>`
     }
   } else if (!list.length) {
-    html = `<div class="msg">No token with a feed matches. Paste a Four.meme token address (from four.meme) to add one.</div>`
+    html = `<div class="msg">No token here matches. Paste any Four.meme token address (copy it from <a href="https://four.meme" target="_blank" rel="noopener">four.meme</a>).</div>`
   }
   box.innerHTML = html
-  for (const b of box.querySelectorAll("[data-feed]")) b.onclick = () => ((S.form.token = S.summary.tokens.find((t) => same(t.feed, b.dataset.feed))), (box.innerHTML = ""), ($("fTokenSearch").value = ""), renderPost())
-  if ($("addToken")) $("addToken").onclick = () => requestFeed(q)
-}
-
-async function requestFeed(token) {
-  if (!S.account && !(await connect())) return
-  const job = progress("Adding the token", ["Confirm in your wallet (testnet, tiny fee)", "Wait for the block", "Wait for the price relay to create the feed (about a minute)"])
-  try {
-    job.step(0)
-    const hash = await write({ address: S.registry, abi: registryAbi, functionName: "requestFeed", args: [token] })
-    job.step(1)
-    await waitTx(hash)
-    job.step(2)
-    for (let i = 0; i < 24; i++) {
-      await new Promise((r) => setTimeout(r, 5000))
-      const d = await api(`/api/token/${token}`)
-      if (d.feed) {
-        await loadSummary()
-        S.form.token = tokenOf(d.feed) || null
-        job.done(`<p class="msg good">Added. You can post a call on it now.</p>`)
-        $("fTokenSearch").value = ""
-        $("fTokenResults").innerHTML = ""
-        renderPost()
-        return
-      }
+  for (const b of box.querySelectorAll("[data-token]")) {
+    b.onclick = () => {
+      S.form.token = pasted && same(pasted.token, b.dataset.token) ? pasted : S.summary.tokens.find((t) => same(t.token, b.dataset.token))
+      box.innerHTML = ""
+      $("fTokenSearch").value = ""
+      renderPost()
     }
-    throw new Error("The relay has not created the feed yet. Try again in a few minutes.")
-  } catch (e) {
-    job.fail(e)
   }
 }
 
@@ -611,7 +587,7 @@ function wireLists() {
       loadCalls()
     }
   }
-  $("cAsset").onchange = () => ((S.calls.feed = $("cAsset").value), loadCalls())
+  $("cAsset").onchange = () => ((S.calls.token = $("cAsset").value), loadCalls())
   $("cSort").onchange = () => ((S.calls.sort = $("cSort").value), loadCalls())
   $("cSearch").oninput = debounce(() => ((S.calls.q = $("cSearch").value.trim()), loadCalls()))
   $("callsMore").onclick = () => loadCalls({ more: true })
@@ -963,7 +939,7 @@ async function post() {
   const job = progress("Posting your call", ["Check the rules", "Load encryption (first time only)", "Encrypt your call in this browser", `Send it with the ${bnb(formatEther(bond))} bond (confirm in your wallet)`, "Wait for the block"])
   try {
     job.step(0)
-    const until = await publicClient.readContract({ address: S.market, abi, functionName: "runningUntil", args: [S.account, t.feed] })
+    const until = await publicClient.readContract({ address: S.market, abi, functionName: "runningUntil", args: [S.account, t.token] })
     if (Number(until) > now()) throw new Error(`You already have a running ${t.symbol} call until ${when(Number(until))}. One at a time per token.`)
     if ((S.balance ?? 0n) < bond + parseEther("0.0003")) throw new Error(`This wallet needs ${bnb(formatEther(bond))} plus a small fee. Get test BNB from ${FAUCET}`)
     job.step(1)
@@ -976,7 +952,7 @@ async function post() {
     const block = await publicClient.getBlock()
     const expiry = block.timestamp + BigInt(S.form.hours * 3600) + 180n
     job.step(3)
-    const hash = await write({ functionName: "post", args: [t.feed, expiry, price, h(encryptedValues[0]), h(encryptedValues[1]), inputProof], value: bond })
+    const hash = await write({ functionName: "post", args: [t.token, expiry, price, h(encryptedValues[0]), h(encryptedValues[1]), inputProof], value: bond })
     job.step(4)
     await waitTx(hash)
     job.done(`<p class="msg good">Posted. It is live now; the start price is the next relayed price.</p><button class="primary" id="seeMine">See my call</button>`)

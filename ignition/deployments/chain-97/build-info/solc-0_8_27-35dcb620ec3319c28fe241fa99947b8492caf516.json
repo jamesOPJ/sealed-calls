@@ -1,0 +1,49 @@
+{
+  "_format": "hh3-sol-build-info-1",
+  "id": "solc-0_8_27-35dcb620ec3319c28fe241fa99947b8492caf516",
+  "solcVersion": "0.8.27",
+  "solcLongVersion": "0.8.27+commit.40a35a09",
+  "compilerType": "solc",
+  "toolVersions": {
+    "hardhat": "3.25.0"
+  },
+  "userSourceNameMap": {
+    "contracts/feeds/PriceBook.sol": "project/contracts/feeds/PriceBook.sol"
+  },
+  "input": {
+    "language": "Solidity",
+    "settings": {
+      "evmVersion": "cancun",
+      "optimizer": {
+        "enabled": true,
+        "runs": 200
+      },
+      "outputSelection": {
+        "*": {
+          "": [
+            "ast"
+          ],
+          "*": [
+            "abi",
+            "evm.bytecode.linkReferences",
+            "evm.bytecode.object",
+            "evm.bytecode.opcodes",
+            "evm.bytecode.sourceMap",
+            "evm.deployedBytecode.immutableReferences",
+            "evm.deployedBytecode.linkReferences",
+            "evm.deployedBytecode.object",
+            "evm.deployedBytecode.opcodes",
+            "evm.deployedBytecode.sourceMap",
+            "evm.methodIdentifiers"
+          ]
+        }
+      },
+      "remappings": []
+    },
+    "sources": {
+      "project/contracts/feeds/PriceBook.sol": {
+        "content": "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.27;\n\n/// @title Relayed prices of Four.meme tokens, for BNB Chain testnet\n/// @notice Four.meme runs on BNB Chain mainnet; the Zama protocol on BNB Chain is testnet only. The relayer copies a\n///         token's mainnet price (its bonding curve, or its deepest PancakeSwap pool once it has graduated) into rounds\n///         here, keyed by the token's mainnet address. Each round records the mainnet block it was read at, so anyone\n///         can check it against mainnet. Prices are in the token's quote currency, one whole token, 18 decimals.\n/// @dev Trusted component: only the relayer can push. It cannot change or delete a pushed round. Any token address\n///      can be asked about; a token the relayer never prices simply has no rounds.\ncontract PriceBook {\n    struct Round {\n        int256 answer;\n        uint64 updatedAt;\n        uint64 sourceBlock;\n    }\n\n    address public immutable relayer;\n    mapping(address token => Round[]) private _rounds;\n\n    event Pushed(address indexed token, uint80 indexed roundId, int256 answer, uint64 sourceBlock);\n\n    error NotRelayer();\n    error BadAnswer();\n    error LengthMismatch();\n    error NoData();\n\n    constructor(address relayer_) {\n        relayer = relayer_;\n    }\n\n    /// @notice Push one price per token, all read at the same mainnet block.\n    function push(address[] calldata tokens, int256[] calldata answers, uint64 sourceBlock) external {\n        if (msg.sender != relayer) revert NotRelayer();\n        if (tokens.length != answers.length) revert LengthMismatch();\n        for (uint256 i = 0; i < tokens.length; i++) {\n            if (answers[i] <= 0) revert BadAnswer();\n            Round[] storage rounds = _rounds[tokens[i]];\n            rounds.push(Round(answers[i], uint64(block.timestamp), sourceBlock));\n            emit Pushed(tokens[i], uint80(rounds.length), answers[i], sourceBlock);\n        }\n    }\n\n    function latestRound(address token) external view returns (uint80) {\n        return uint80(_rounds[token].length);\n    }\n\n    /// @dev Like Chainlink's latestRoundData, but returns zeros for a token without rounds instead of reverting.\n    function latestRoundData(address token) external view returns (uint80, int256, uint256, uint256, uint80) {\n        uint256 n = _rounds[token].length;\n        if (n == 0) return (0, 0, 0, 0, 0);\n        return getRoundData(token, uint80(n));\n    }\n\n    /// @dev Round ids start at 1. Reverts for a round that does not exist.\n    function getRoundData(address token, uint80 roundId) public view returns (uint80, int256, uint256, uint256, uint80) {\n        Round[] storage rounds = _rounds[token];\n        if (roundId == 0 || roundId > rounds.length) revert NoData();\n        Round memory r = rounds[roundId - 1];\n        return (roundId, r.answer, r.updatedAt, r.updatedAt, roundId);\n    }\n\n    function sourceBlockOf(address token, uint80 roundId) external view returns (uint64) {\n        Round[] storage rounds = _rounds[token];\n        if (roundId == 0 || roundId > rounds.length) revert NoData();\n        return rounds[roundId - 1].sourceBlock;\n    }\n}\n"
+      }
+    }
+  }
+}

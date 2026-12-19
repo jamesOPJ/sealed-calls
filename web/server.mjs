@@ -1,8 +1,8 @@
 // Sealed Calls demo site: serves the built front-end and a paged, indexed read-only view of the contracts.
-// The index lives in memory and is refreshed every 15 s: tokens (feeds in the registry, with mainnet metadata), calls
-// (only unfinished ones are re-read), buyers, refunds and names from events, caller records computed from the calls,
-// and a per-feed cache of relayed price rounds.
-// MARKET_ADDRESS and REGISTRY_ADDRESS pick the contracts; START_BLOCK is their deployment block.
+// The index lives in memory and is refreshed every 15 s: tokens (every token with a call, plus a few suggested ones,
+// with mainnet metadata), calls (only unfinished ones are re-read), buyers, refunds and names from events, caller
+// records computed from the calls, and a per-token cache of relayed price rounds from the PriceBook.
+// MARKET_ADDRESS and PRICEBOOK_ADDRESS pick the contracts; START_BLOCK is their deployment block.
 import { createServer } from "node:http"
 import { readFileSync, existsSync, statSync } from "node:fs"
 import { extname, join, normalize } from "node:path"
@@ -14,14 +14,16 @@ import { priceReader, isFourMeme } from "../scripts/fourmeme-price.mjs"
 
 const PORT = Number(process.env.PORT || 5058)
 const MARKET = process.env.MARKET_ADDRESS
-const REGISTRY = process.env.REGISTRY_ADDRESS
+const PRICEBOOK = process.env.PRICEBOOK_ADDRESS
 const START_BLOCK = BigInt(process.env.START_BLOCK || 0)
-if (!process.env.DEMO_FAKE && (!MARKET || !REGISTRY)) throw new Error("Set MARKET_ADDRESS and REGISTRY_ADDRESS")
+if (!process.env.DEMO_FAKE && (!MARKET || !PRICEBOOK)) throw new Error("Set MARKET_ADDRESS and PRICEBOOK_ADDRESS")
 const DIST = new URL(`./${process.env.DIST_DIR || "dist"}/`, import.meta.url).pathname // DIST_DIR lets a test build run beside the live one
 const artifact = (p) => JSON.parse(readFileSync(new URL(`../artifacts/contracts/${p}`, import.meta.url))).abi
 const abi = artifact("SealedCalls.sol/SealedCalls.json")
-const registryAbi = artifact("feeds/FeedRegistry.sol/FeedRegistry.json")
-const feedAbi = artifact("feeds/RelayFeed.sol/RelayFeed.json")
+const bookAbi = artifact("feeds/PriceBook.sol/PriceBook.json")
+// Shown in the post form before anyone has called them, so a visitor has something to pick. Any Four.meme token can be
+// called by pasting its address.
+const SUGGESTED = (process.env.SUGGESTED_TOKENS || "0xb64228EBE88E610E7Ae284C04eE0803E53Dcffff,0x86Bb94DdD16Efc8bc58e6b056e8df71D9e666429,0x9dEAD401e93DcBeeeCf7052C5482ec369dA7fFff,0xd4fF7C3292AF3868c9C12077481FbB9F20aCFfFF").split(",").filter(isAddress)
 const EVENTS = {
   bought: parseAbiItem("event Bought(uint256 indexed id, address indexed buyer)"),
   refunded: parseAbiItem("event Refunded(uint256 indexed id, address indexed buyer, uint256 amount)"),
@@ -43,7 +45,7 @@ const lc = (a) => a.toLowerCase()
 // ---------------------------------------------------------------- index
 
 const idx = {
-  tokens: new Map(), // lowercase feed -> token info
+  tokens: new Map(), // lowercase token -> token info
   calls: new Map(), // id -> call
   buyers: new Map(), // id -> Set(lowercase buyer)
   refunded: new Set(), // `${id}:${buyer}`
@@ -53,7 +55,7 @@ const idx = {
   totals: {},
   updatedAt: 0
 }
-const rounds = new Map() // lowercase feed -> [{ id, at, price }] sorted by id
+const rounds = new Map() // lowercase token -> [{ id, at, price }] sorted by id
 
 // Mainnet facts about a Four.meme token. Name, symbol and quote never change and are read once; whether it has
 // graduated is re-read every 10 minutes.
@@ -104,43 +106,40 @@ async function eachLimited(items, limit, fn) {
   }))
 }
 
+const tokenInfo = (token) => ({ token, symbol: "", name: "", quoteSymbol: "BNB", graduated: false, fourMeme: null, price: null, updatedAt: 0, roundId: 0 })
+
 async function refreshTokens() {
-  const count = Number(await client.readContract({ address: REGISTRY, abi: registryAbi, functionName: "feedCount" }))
-  const known = idx.tokens.size
-  if (count > known) {
-    const feeds = await client.multicall({ contracts: [...Array(count - known).keys()].map((i) => ({ address: REGISTRY, abi: registryAbi, functionName: "feeds", args: [BigInt(known + i)] })), allowFailure: false })
-    const meta = await client.multicall({ contracts: feeds.flatMap((f) => [{ address: f, abi: feedAbi, functionName: "token" }, { address: f, abi: feedAbi, functionName: "symbol" }]), allowFailure: false })
-    feeds.forEach((f, k) => idx.tokens.set(lc(f), { feed: f, token: meta[2 * k], symbol: meta[2 * k + 1], name: "", quoteSymbol: "BNB", graduated: false, price: null, updatedAt: 0 }))
-  }
+  for (const token of [...SUGGESTED, ...[...idx.calls.values()].map((c) => c.token)]) if (!idx.tokens.has(lc(token))) idx.tokens.set(lc(token), tokenInfo(token))
   const list = [...idx.tokens.values()]
   if (!list.length) return
-  const latest = await client.multicall({ contracts: list.map((t) => ({ address: t.feed, abi: feedAbi, functionName: "latestRoundData" })), allowFailure: true })
+  const latest = await client.multicall({ contracts: list.map((t) => ({ address: PRICEBOOK, abi: bookAbi, functionName: "latestRoundData", args: [t.token] })), allowFailure: true })
   list.forEach((t, k) => {
-    if (latest[k].status === "success") Object.assign(t, { relayedPrice: wei(latest[k].result[1]), updatedAt: Number(latest[k].result[3]), roundId: Number(latest[k].result[0]) })
+    if (latest[k].status === "success" && latest[k].result[0] > 0n) Object.assign(t, { relayedPrice: wei(latest[k].result[1]), updatedAt: Number(latest[k].result[3]), roundId: Number(latest[k].result[0]) })
     t.price = t.livePrice ?? t.relayedPrice ?? null
+  })
+  await eachLimited(list, 5, async (t) => {
+    const m = await mainnetToken(t.token)
+    t.fourMeme = !!m
+    if (m) Object.assign(t, { symbol: m.symbol, name: m.name, quoteSymbol: m.quoteSymbol, graduated: m.graduated, quote: m.quote })
   })
   // Live prices for tokens with a running call, and for the first 50 tokens the post form lists.
   const now = Date.now() / 1000
-  const running = new Set([...idx.calls.values()].filter((c) => c.status === "Open" && c.expiry > now).map((c) => lc(c.feed)))
-  const shown = new Set(tokenList(new URLSearchParams()).map((t) => lc(t.feed)))
-  await eachLimited(list, 5, async (t) => {
-    const m = await mainnetToken(t.token)
-    if (m) Object.assign(t, { name: m.name, quoteSymbol: m.quoteSymbol, graduated: m.graduated, quote: m.quote })
-    if (running.has(lc(t.feed)) || shown.has(lc(t.feed))) {
-      const p = await livePrice(t.token)
-      if (p != null) t.livePrice = p
-    }
+  const running = new Set([...idx.calls.values()].filter((c) => c.status === "Open" && c.expiry > now).map((c) => lc(c.token)))
+  const shown = new Set(tokenList(new URLSearchParams()).map((t) => lc(t.token)))
+  await eachLimited(list.filter((t) => t.fourMeme && (running.has(lc(t.token)) || shown.has(lc(t.token)))), 5, async (t) => {
+    const p = await livePrice(t.token)
+    if (p != null) t.livePrice = p
+    t.price = t.livePrice ?? t.relayedPrice ?? null
   })
 }
 
 function toCall(i, c) {
-  const t = idx.tokens.get(lc(c.feed)) || {}
+  const t = idx.tokens.get(lc(c.token)) || {}
   return {
     id: i,
     caller: c.caller,
-    feed: c.feed,
-    token: t.token || null,
-    asset: t.symbol || c.feed.slice(0, 8),
+    token: c.token,
+    asset: t.symbol || c.token.slice(0, 8),
     quoteSymbol: t.quoteSymbol || "BNB",
     postedAt: Number(c.postedAt),
     expiry: Number(c.expiry),
@@ -186,27 +185,27 @@ async function refreshEvents() {
   }
 }
 
-// Relayed rounds of each feed that has a running call, for the start price and the observed high and low.
+// Relayed rounds of each token that has an unsettled call, for the start price the contract will use.
 async function refreshRounds() {
   const open = [...idx.calls.values()].filter((c) => c.status === "Open")
   for (const t of idx.tokens.values()) {
-    if (!open.some((c) => lc(c.feed) === lc(t.feed)) || !t.roundId) continue
-    const list = rounds.get(lc(t.feed)) ?? []
+    if (!open.some((c) => lc(c.token) === lc(t.token)) || !t.roundId) continue
+    const list = rounds.get(lc(t.token)) ?? []
     const from = list.length ? list[list.length - 1].id + 1 : Math.max(1, t.roundId - 200)
     const ids = []
     for (let r = from; r <= t.roundId; r++) ids.push(r)
     for (let k = 0; k < ids.length; k += 200) {
       const batch = ids.slice(k, k + 200)
-      const res = await client.multicall({ contracts: batch.map((id) => ({ address: t.feed, abi: feedAbi, functionName: "getRoundData", args: [BigInt(id)] })), allowFailure: true })
+      const res = await client.multicall({ contracts: batch.map((id) => ({ address: PRICEBOOK, abi: bookAbi, functionName: "getRoundData", args: [t.token, BigInt(id)] })), allowFailure: true })
       batch.forEach((id, j) => res[j].status === "success" && list.push({ id, at: Number(res[j].result[3]), price: wei(res[j].result[1]) }))
     }
-    rounds.set(lc(t.feed), list)
+    rounds.set(lc(t.token), list)
   }
 }
 
 // The start price the contract will use: the first relayed round after posting.
 function livePath(c) {
-  const list = rounds.get(lc(c.feed))
+  const list = rounds.get(lc(c.token))
   const first = list?.find((r) => r.at > c.postedAt)
   return first ? { startPreview: first.price } : {}
 }
@@ -254,14 +253,14 @@ function derive() {
   ranked.forEach((c, i) => (c.rank = c.settled ? i + 1 : null))
   const calls = [...idx.calls.values()]
   const sum = (f) => calls.reduce((a, c) => a + f(c), 0)
-  for (const t of idx.tokens.values()) t.openCalls = calls.filter((c) => lc(c.feed) === lc(t.feed) && c.status === "Open" && c.expiry > now).length
+  for (const t of idx.tokens.values()) t.openCalls = calls.filter((c) => lc(c.token) === lc(t.token) && c.status === "Open" && c.expiry > now).length
   idx.totals = {
     calls: calls.length,
     open: sum((c) => (c.status === "Open" && c.expiry > now ? 1 : 0)),
     right: sum((c) => (c.status === "Right" ? 1 : 0)),
     wrong: sum((c) => (c.status === "Wrong" ? 1 : 0)),
     callers: idx.callers.length,
-    tokens: idx.tokens.size,
+    tokens: new Set(calls.map((c) => lc(c.token))).size,
     refunded: sum((c) => (c.status === "Wrong" || c.status === "Void" ? c.price * c.buyers : 0)),
     burned: sum((c) => (c.status === "Wrong" ? c.bond : 0)),
     paidToCallers: sum((c) => (c.status === "Right" ? c.price * c.buyers * 0.9 : 0))
@@ -276,9 +275,9 @@ let refreshing = null
 async function refresh() {
   refreshing ??= (async () => {
     try {
-      await refreshTokens()
       await refreshEvents()
       await refreshCalls()
+      await refreshTokens()
       await refreshRounds()
       derive()
     } catch (e) {
@@ -296,9 +295,12 @@ const callerSummary = (addr) => idx.callers.find((c) => lc(c.address) === lc(add
 
 function present(c, viewer) {
   const s = callerSummary(c.caller)
-  const t = idx.tokens.get(lc(c.feed)) || {}
+  const t = idx.tokens.get(lc(c.token)) || {}
   const out = {
     ...c,
+    asset: t.symbol || c.asset,
+    quoteSymbol: t.quoteSymbol || c.quoteSymbol,
+    fourMeme: t.fourMeme ?? null,
     tokenName: t.name || "",
     graduated: !!t.graduated,
     priceNow: t.price ?? null,
@@ -319,7 +321,7 @@ function queryCalls(p) {
   const now = Date.now() / 1000
   const viewer = isAddress(p.get("viewer") || "") ? lc(p.get("viewer")) : null
   const status = p.get("status") || "open"
-  const feed = p.get("feed")
+  const token = p.get("token")
   const caller = p.get("caller")
   const mine = isAddress(p.get("mine") || "") ? lc(p.get("mine")) : null
   const q = (p.get("q") || "").trim().toLowerCase()
@@ -327,14 +329,14 @@ function queryCalls(p) {
   const live = (c) => c.status === "Open" && c.expiry > now
   if (status === "open") list = list.filter(live)
   else if (status === "ended") list = list.filter((c) => !live(c))
-  if (feed && isAddress(feed)) list = list.filter((c) => lc(c.feed) === lc(feed))
+  if (token && isAddress(token)) list = list.filter((c) => lc(c.token) === lc(token))
   if (caller && isAddress(caller)) list = list.filter((c) => lc(c.caller) === lc(caller))
   if (mine) list = list.filter((c) => lc(c.caller) === mine || idx.buyers.get(c.id)?.has(mine))
   if (q) {
     list = list.filter((c) => {
-      const t = idx.tokens.get(lc(c.feed)) || {}
+      const t = idx.tokens.get(lc(c.token)) || {}
       const name = idx.names.get(lc(c.caller)) || ""
-      return lc(c.caller).startsWith(q) || name.toLowerCase().includes(q) || (t.symbol || "").toLowerCase().includes(q) || (t.name || "").toLowerCase().includes(q) || (t.token && lc(t.token).startsWith(q))
+      return lc(c.caller).startsWith(q) || name.toLowerCase().includes(q) || (t.symbol || "").toLowerCase().includes(q) || (t.name || "").toLowerCase().includes(q) || lc(c.token).startsWith(q)
     })
   }
   const rankOf = (c) => callerSummary(c.caller).skill ?? 0
@@ -373,7 +375,7 @@ function queryCallers(p) {
 
 function tokenList(p) {
   const q = (p.get("q") || "").trim().toLowerCase()
-  let list = [...idx.tokens.values()]
+  let list = [...idx.tokens.values()].filter((t) => t.fourMeme)
   if (q) list = list.filter((t) => t.symbol.toLowerCase().includes(q) || (t.name || "").toLowerCase().includes(q) || lc(t.token).startsWith(q))
   return list.sort((a, b) => (b.openCalls || 0) - (a.openCalls || 0) || a.symbol.localeCompare(b.symbol)).slice(0, 50)
 }
@@ -405,7 +407,7 @@ createServer(async (req, res) => {
   if (url.pathname.startsWith("/api/")) {
     if (!idx.updatedAt && !process.env.DEMO_FAKE) await refresh()
     if (!idx.updatedAt) return sendJson(req, res, 502, { error: "Could not read BNB Chain testnet right now. Try again in a minute." })
-    const base = { market: MARKET, registry: REGISTRY, now: Math.floor(Date.now() / 1000), updatedAt: idx.updatedAt }
+    const base = { market: MARKET, priceBook: PRICEBOOK, now: Math.floor(Date.now() / 1000), updatedAt: idx.updatedAt }
     if (url.pathname === "/api/summary") return sendJson(req, res, 200, { ...base, totals: idx.totals, tokens: tokenList(new URLSearchParams()) })
     if (url.pathname === "/api/calls") return sendJson(req, res, 200, { ...base, ...queryCalls(url.searchParams) })
     if (url.pathname === "/api/callers") return sendJson(req, res, 200, { ...base, ...queryCallers(url.searchParams) })
@@ -414,8 +416,10 @@ createServer(async (req, res) => {
     if (m) return sendJson(req, res, 200, { ...base, caller: callerSummary(m[1]) })
     m = url.pathname.match(/^\/api\/token\/(0x[0-9a-fA-F]{40})$/)
     if (m) {
-      const known = [...idx.tokens.values()].find((t) => lc(t.token) === lc(m[1]))
-      return sendJson(req, res, 200, { ...base, token: m[1], feed: known?.feed || null, fourMeme: process.env.DEMO_FAKE ? null : await mainnetToken(m[1]) })
+      // Any address: says whether the relay will price it (a Four.meme token on mainnet) and its live price.
+      const fourMeme = process.env.DEMO_FAKE ? null : await mainnetToken(m[1])
+      const price = fourMeme ? await livePrice(m[1]) : null
+      return sendJson(req, res, 200, { ...base, token: m[1], fourMeme, price, openCalls: idx.tokens.get(lc(m[1]))?.openCalls || 0 })
     }
     return sendJson(req, res, 404, { error: "unknown endpoint" })
   }
@@ -429,7 +433,7 @@ createServer(async (req, res) => {
   const immutable = path.startsWith("/assets/")
   res.writeHead(200, { ...HEADERS, "Content-Type": TYPES[extname(file)] || "application/octet-stream", "Cache-Control": immutable ? "public, max-age=31536000, immutable" : "no-cache" })
   res.end(readFileSync(file))
-}).listen(PORT, "127.0.0.1", () => console.log("sealed calls site on", PORT, "market", MARKET, "registry", REGISTRY))
+}).listen(PORT, "127.0.0.1", () => console.log("sealed calls site on", PORT, "market", MARKET, "price book", PRICEBOOK))
 
 // DEMO_FAKE=N fills the index with N synthetic calls instead of reading the chain, to check paging, sorting and search
 // at a scale the testnet demo does not have. Never set it on the public site.
@@ -440,8 +444,8 @@ if (process.env.DEMO_FAKE) {
   const t0 = Math.floor(Date.now() / 1000)
   const syms = ["BLIQ", "OPBNB", "太羊", "RoboClaw", "PEPE4", "吉祥羊", "MOONCAT", "BR"]
   syms.forEach((s, i) => {
-    const feed = `0x${(i + 1).toString(16).padStart(4, "0")}${"fe".repeat(18)}`
-    idx.tokens.set(lc(feed), { feed, token: `0x${(i + 1).toString(16).padStart(4, "0")}${"aa".repeat(16)}4444`, symbol: s, name: `${s} token`, quoteSymbol: i % 3 === 2 ? "USDT" : "BNB", graduated: i % 4 === 3, price: 1e-8 * (1 + i), updatedAt: t0 })
+    const token = `0x${(i + 1).toString(16).padStart(4, "0")}${"aa".repeat(16)}4444`
+    idx.tokens.set(lc(token), { token, symbol: s, name: `${s} token`, quoteSymbol: i % 3 === 2 ? "USDT" : "BNB", graduated: i % 4 === 3, fourMeme: true, price: 1e-8 * (1 + i), updatedAt: t0 })
   })
   const feeds = [...idx.tokens.values()]
   const callers = Array.from({ length: Math.max(5, Math.round(n / 8)) }, (_, i) => `0x${(i + 1).toString(16).padStart(4, "0")}${"ab".repeat(18)}`)
@@ -461,7 +465,7 @@ if (process.env.DEMO_FAKE) {
     const exit = live ? null : entry * (1 + sign * (moveBps / 10000) * (right ? 1.2 : rnd() * 0.9))
     const price = [0.002, 0.003, 0.005, 0.01][Math.floor(rnd() * 4)]
     idx.calls.set(i, {
-      id: i, caller: callers[k], feed: t.feed, token: t.token, asset: t.symbol, quoteSymbol: t.quoteSymbol, postedAt, expiry, price,
+      id: i, caller: callers[k], token: t.token, asset: t.symbol, quoteSymbol: t.quoteSymbol, postedAt, expiry, price,
       priceWei: String(BigInt(Math.round(price * 1e6)) * 10n ** 12n), bond: Math.max(price, 0.002), buyers: Math.floor(rnd() * 12),
       status: live ? "Open" : rnd() < 0.03 ? "Void" : right ? "Right" : "Wrong", entryPrice: entry, exitPrice: exit,
       revealed: live ? null : { up, moveBps }, handles: { up: "0x" + "0".repeat(64), moveBps: "0x" + "0".repeat(64), right: "0x" + "0".repeat(64) }

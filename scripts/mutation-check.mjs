@@ -1,6 +1,7 @@
 // Do the tests catch what they claim? Removes one guard at a time from the contracts and runs the test suite.
 // Every guard must make at least one test fail. Works on a copy in a temporary folder; the repo is never touched.
-// Usage: node scripts/mutation-check.mjs            (needs Node 22 and `npm install` done once)
+// Usage: node scripts/mutation-check.mjs [text]     (needs Node 22 and `npm install` done once)
+//        With text, only the guards whose name contains it are checked.
 import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -8,14 +9,13 @@ import { spawnSync } from "node:child_process"
 
 const repo = new URL("..", import.meta.url).pathname
 const MARKET = "contracts/SealedCalls.sol"
-const FEED = "contracts/feeds/RelayFeed.sol"
-const REGISTRY = "contracts/feeds/FeedRegistry.sol"
+const BOOK = "contracts/feeds/PriceBook.sol"
 
 // [file, guard, text to find (must occur exactly once), replacement]
 // Not listed because the language or another check already enforces them: "settle only after expiry" (an end round
-// after expiry cannot exist earlier) and the feed's own round bounds check (Solidity's array bounds check).
+// after expiry cannot exist earlier) and the price book's round bounds check (Solidity's array bounds check).
 const MUTATIONS = [
-  [MARKET, "only feeds from the registry", "if (!registry.isFeed(feed)) revert UnknownFeed();", ""],
+  [MARKET, "a token is required", "if (token == address(0)) revert NoToken();", ""],
   [MARKET, "1% floor under encryption", "FHE.max(FHE.fromExternal(moveBps, inputProof), MIN_MOVE_BPS)", "FHE.fromExternal(moveBps, inputProof)"],
   [MARKET, "exact bond", "if (msg.value != bond) revert WrongAmount(bond);", ""],
   [MARKET, "exact price", "if (msg.value != c.price) revert WrongAmount(c.price);", ""],
@@ -46,10 +46,11 @@ const MUTATIONS = [
   [MARKET, "unique names", "if (holder != address(0) && holder != msg.sender) revert NameTaken();", ""],
   [MARKET, "rename frees the old name", "if (old.length != 0) delete nameOwner[_nameKey(old)];", ""],
   [MARKET, "name characters", "} else {\n                revert BadName();\n            }", "} else {\n                lower[i] = ch;\n            }"],
-  [FEED, "only the relayer pushes prices", "if (msg.sender != relayer) revert NotRelayer();", ""],
-  [FEED, "no zero prices", "if (answer <= 0) revert BadAnswer();", ""],
-  [REGISTRY, "only the relayer creates feeds", "if (msg.sender != relayer) revert NotRelayer();", ""],
-  [REGISTRY, "one feed per token", "if (existing != address(0)) revert FeedExists(existing);\n        feed =", "feed ="],
+  [BOOK, "only the relayer pushes prices", "if (msg.sender != relayer) revert NotRelayer();", ""],
+  [BOOK, "no zero prices", "if (answers[i] <= 0) revert BadAnswer();", ""],
+  [BOOK, "one price per token", "if (tokens.length != answers.length) revert LengthMismatch();", ""],
+  [BOOK, "rounds keep their mainnet block", "rounds.push(Round(answers[i], uint64(block.timestamp), sourceBlock));", "rounds.push(Round(answers[i], uint64(block.timestamp), 0));"],
+  [BOOK, "no data reads as zeros", "if (n == 0) return (0, 0, 0, 0, 0);", ""],
 ]
 
 const work = mkdtempSync(join(tmpdir(), "sealed-calls-mutation-"))
@@ -64,7 +65,8 @@ if (baseline.status !== 0) {
 }
 let caught = 0
 const missed = []
-for (const [file, guard, find, replace] of MUTATIONS) {
+const selected = MUTATIONS.filter(([, guard]) => !process.argv[2] || guard.includes(process.argv[2]))
+for (const [file, guard, find, replace] of selected) {
   const path = join(work, file)
   const original = readFileSync(path, "utf8")
   const n = original.split(find).length - 1
@@ -86,5 +88,5 @@ for (const [file, guard, find, replace] of MUTATIONS) {
   }
 }
 rmSync(work, { recursive: true, force: true })
-console.log(`\n${caught} of ${MUTATIONS.length} guards caught${missed.length ? `; missed: ${missed.join(", ")}` : ""}`)
+console.log(`\n${caught} of ${selected.length} guards caught${missed.length ? `; missed: ${missed.join(", ")}` : ""}`)
 process.exit(missed.length ? 1 : 0)
