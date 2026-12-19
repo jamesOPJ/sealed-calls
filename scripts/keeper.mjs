@@ -1,13 +1,17 @@
-// Settlement keeper for Sealed Calls (BSC testnet). Anyone could run this; it only calls the public functions:
-// settle (with the first Chainlink round after posting and after expiry), finalize (with the KMS-signed public
-// decryption of the result), voidWithoutPrice, and refund for every buyer of a wrong or void call.
+// Settlement keeper for Sealed Calls (BSC testnet). Anyone could run this; it only calls public functions:
+// - touch: while a call runs (and up to 1 h after expiry), submit the Chainlink round with the highest and the lowest
+//   price since entry whenever they are new extremes. Both sides are always submitted, so touches say nothing about
+//   a call's direction.
+// - settle (after expiry + 1 h, with the first round after posting and after expiry), finalize (with the KMS-signed
+//   public decryption of the result), voidWithoutPrice, and refund for every buyer of a wrong or void call.
 import { readFileSync, writeFileSync, existsSync } from "node:fs"
 import { parseAbiItem } from "viem"
 import { MARKET, marketAbi, publicClient, walletFor, accountFor, getFhevm, send } from "./lib.mjs"
 
-const START_BLOCK = 149223800n
+const START_BLOCK = BigInt(process.env.START_BLOCK || 0)
 const LOG_CHUNK = 5000n
-const STATE = new URL("./keeper-state.json", import.meta.url)
+const STATE = new URL(`./keeper-state-${MARKET.toLowerCase()}.json`, import.meta.url)
+const TOUCH_GRACE = 3600n
 const MAX_ROUND_DELAY = 7200n
 const Status = ["Open", "Settling", "Right", "Wrong", "Void"]
 const feedAbi = [
@@ -15,63 +19,111 @@ const feedAbi = [
   parseAbiItem("function getRoundData(uint80) view returns (uint80,int256,uint256,uint256,uint80)")
 ]
 const boughtEvent = parseAbiItem("event Bought(uint256 indexed id, address indexed buyer)")
+const heldEvent = parseAbiItem("event PaymentHeld(address indexed account, uint256 amount)")
 const keeper = accountFor("KEEPER")
 const wallet = walletFor(keeper)
 const log = (...a) => console.log(new Date().toISOString(), ...a)
 
 const state = existsSync(STATE) ? JSON.parse(readFileSync(STATE)) : { cursor: String(START_BLOCK), buyers: {} }
 const save = () => writeFileSync(STATE, JSON.stringify(state, null, 1))
+const MASK = (1n << 64n) - 1n
 
-async function updatedAt(feed, roundId) {
-  try {
-    const r = await publicClient.readContract({ address: feed, abi: feedAbi, functionName: "getRoundData", args: [roundId] })
-    return r[3]
-  } catch {
-    return 0n
+// ---------------------------------------------------------------- Chainlink rounds, cached per feed
+
+const roundCache = new Map() // feed -> Map(roundId -> { price, at })
+
+async function roundsBetween(feed, fromId, toId) {
+  let m = roundCache.get(feed)
+  if (!m) roundCache.set(feed, (m = new Map()))
+  const missing = []
+  for (let r = fromId; r <= toId; r++) if (!m.has(r)) missing.push(r)
+  for (let i = 0; i < missing.length; i += 100) {
+    const batch = missing.slice(i, i + 100)
+    const res = await publicClient.multicall({ contracts: batch.map((r) => ({ address: feed, abi: feedAbi, functionName: "getRoundData", args: [r] })), allowFailure: true })
+    batch.forEach((r, k) => res[k].status === "success" && m.set(r, { price: res[k].result[1], at: res[k].result[3] }))
   }
+  const out = []
+  for (let r = fromId; r <= toId; r++) if (m.has(r)) out.push({ id: r, ...m.get(r) })
+  return out
+}
+
+async function latestRound(feed) {
+  const l = await publicClient.readContract({ address: feed, abi: feedAbi, functionName: "latestRoundData" })
+  return { id: l[0], at: l[3] }
 }
 
 // First round of the feed's current phase updated strictly after t, or null if none yet.
 async function firstRoundAfter(feed, t) {
-  const latest = await publicClient.readContract({ address: feed, abi: feedAbi, functionName: "latestRoundData" })
-  if (latest[3] <= t) return null
-  const phase = latest[0] >> 64n
+  const latest = await latestRound(feed)
+  if (latest.at <= t) return null
+  const phase = latest.id >> 64n
   let lo = 1n
-  let hi = latest[0] & ((1n << 64n) - 1n)
+  let hi = latest.id & MASK
   while (lo < hi) {
     const mid = (lo + hi) / 2n
-    if ((await updatedAt(feed, (phase << 64n) | mid)) > t) hi = mid
+    const [r] = await roundsBetween(feed, (phase << 64n) | mid, (phase << 64n) | mid)
+    if (r && r.at > t) hi = mid
     else lo = mid + 1n
   }
   return (phase << 64n) | lo
 }
 
-async function syncBuyers() {
+// ---------------------------------------------------------------- events
+
+async function syncLogs() {
   const head = await publicClient.getBlockNumber()
   let from = BigInt(state.cursor)
   while (from <= head) {
     const to = from + LOG_CHUNK - 1n > head ? head : from + LOG_CHUNK - 1n
-    const logs = await publicClient.getLogs({ address: MARKET, event: boughtEvent, fromBlock: from, toBlock: to })
-    for (const l of logs) {
+    const [bought, held] = await Promise.all([
+      publicClient.getLogs({ address: MARKET, event: boughtEvent, fromBlock: from, toBlock: to }),
+      publicClient.getLogs({ address: MARKET, event: heldEvent, fromBlock: from, toBlock: to })
+    ])
+    for (const l of bought) {
       const id = String(l.args.id)
       state.buyers[id] ??= []
       if (!state.buyers[id].includes(l.args.buyer)) state.buyers[id].push(l.args.buyer)
     }
+    for (const l of held) log("payment held for", l.args.account, String(l.args.amount), "wei (claimable with withdraw)", l.transactionHash)
     from = to + 1n
     state.cursor = String(from)
   }
   save()
 }
 
+// ---------------------------------------------------------------- per call
+
+async function touchExtremes(id, c) {
+  const entryRound = await firstRoundAfter(c.feed, c.postedAt)
+  if (!entryRound) return
+  const [entry] = await roundsBetween(c.feed, entryRound, entryRound)
+  if (!entry || entry.at > c.postedAt + MAX_ROUND_DELAY || entry.at >= c.expiry) return // stale entry: settlement voids it
+  const latest = await latestRound(c.feed)
+  if ((latest.id >> 64n) !== (entryRound >> 64n)) return // phase change: leave it to settlement
+  const window = (await roundsBetween(c.feed, entryRound + 1n, latest.id)).filter((r) => r.at > entry.at && r.at <= c.expiry && r.price > 0n)
+  if (!window.length) return
+  const high = c.entryAt ? c.high : entry.price
+  const low = c.entryAt ? c.low : entry.price
+  const max = window.reduce((a, b) => (b.price > a.price ? b : a))
+  const min = window.reduce((a, b) => (b.price < a.price ? b : a))
+  for (const [side, r, better] of [["high", max, max.price > high], ["low", min, min.price < low]]) {
+    if (!better) continue
+    const tx = await send(wallet, { address: MARKET, abi: marketAbi, functionName: "touch", args: [id, entryRound, r.id] })
+    log(id, "touch", side, String(r.price), "round", String(r.id & MASK), tx.hash, "gas", tx.gasUsed)
+  }
+}
+
 async function tick() {
-  await syncBuyers()
+  await syncLogs()
   const now = (await publicClient.getBlock()).timestamp
   const count = await publicClient.readContract({ address: MARKET, abi: marketAbi, functionName: "callCount" })
   for (let id = 0n; id < count; id++) {
     const c = await publicClient.readContract({ address: MARKET, abi: marketAbi, functionName: "getCall", args: [id] })
     const status = Status[c.status]
     try {
-      if (status === "Open" && now > c.expiry) {
+      if (status === "Open" && now <= c.expiry + TOUCH_GRACE) {
+        await touchExtremes(id, c)
+      } else if (status === "Open") {
         const exitRound = await firstRoundAfter(c.feed, c.expiry)
         if (!exitRound) {
           if (now > c.expiry + MAX_ROUND_DELAY) log(id, "voidWithoutPrice", (await send(wallet, { address: MARKET, abi: marketAbi, functionName: "voidWithoutPrice", args: [id] })).hash)

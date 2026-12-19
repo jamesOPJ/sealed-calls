@@ -26,7 +26,7 @@ yarn.lock
 
 # Sealed Calls
 !ignition/deployments/
-scripts/keeper-state.json
+scripts/keeper-state*.json
 scripts/live-call-*.json
 spike/
 web/e2e/out/
