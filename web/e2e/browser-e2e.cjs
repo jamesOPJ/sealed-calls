@@ -13,6 +13,7 @@ const { createPublicClient, createWalletClient, http } = require("viem")
 const { privateKeyToAccount } = require("viem/accounts")
 const { bscTestnet } = require("viem/chains")
 
+const T0 = Date.now()
 const [mode, keyFile, keyName, ...rest] = process.argv.slice(2)
 const SITE = process.env.SITE || "http://127.0.0.1:5931/"
 const OUT = process.env.OUT || path.join(__dirname, "out")
@@ -40,6 +41,8 @@ function walletHandler() {
   const rpc = createPublicClient({ chain: bscTestnet, transport: http(RPC) })
   const signer = createWalletClient({ account, chain: bscTestnet, transport: http(RPC) })
   const handle = async (method, params) => {
+    // TIMING=1 prints when the page asks the wallet for something, to see where a step waits.
+    if (process.env.TIMING && !/^eth_(call|chainId|accounts|blockNumber|getBalance|estimateGas|gasPrice|getTransactionReceipt|getBlockByNumber|getTransactionByHash|maxPriorityFeePerGas)$/.test(method)) console.log(`[${((Date.now() - T0) / 1000).toFixed(1)}s] wallet: ${method}`)
     switch (method) {
       case "eth_requestAccounts":
       case "eth_accounts":
@@ -186,8 +189,18 @@ const waitModal = (page, re, ms = 300000) =>
         const [id] = rest
         await page.evaluate(() => document.querySelector('[data-status="all"]').click())
         await page.waitForSelector(`[data-reveal="${id}"]`, { timeout: 30000 })
+        if (process.env.WAIT) await new Promise((r) => setTimeout(r, Number(process.env.WAIT))) // like a person looking around first
         await page.click(`[data-reveal="${id}"]`)
-        await Promise.race([waitModal(page, /AT LEAST/), page.waitForSelector("#psMsg.bad", { timeout: 300000 })])
+        if (process.env.TIMING) {
+          // Print each step as it becomes the active one.
+          let last = ""
+          const timer = setInterval(async () => {
+            const cur = await page.evaluate(() => document.querySelector(".progress li.on, .progress li.active, .progress li.now")?.innerText.split("\n")[0] || "").catch(() => "")
+            if (cur && cur !== last) console.log(`[${((Date.now() - T0) / 1000).toFixed(1)}s] step: ${(last = cur)}`)
+          }, 200)
+          await Promise.race([waitModal(page, /AT LEAST/), page.waitForSelector("#psMsg.bad", { timeout: 300000 })]).finally(() => clearInterval(timer))
+          console.log(`[${((Date.now() - T0) / 1000).toFixed(1)}s] decrypted`)
+        } else await Promise.race([waitModal(page, /AT LEAST/), page.waitForSelector("#psMsg.bad", { timeout: 300000 })])
       }
       ok = true
     } catch (e) {

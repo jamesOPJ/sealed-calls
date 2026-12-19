@@ -277,9 +277,17 @@ function renderKpis() {
     .join("")
 }
 
+// A record next to what guessing would have done: for each settled call, the chance that a random direction with the
+// same target would have come true (from the real start and end prices), averaged.
+const MIN_RANKED = 3
+const pct0 = (x) => `${Math.round(x * 100)}%`
+const rightRate = (r) => pct0(r.right / r.settled)
+const guessRate = (r) => pct0((r.chance ?? 0) / r.settled)
+const rankText = (r) => (r.rank ? `#${r.rank}` : r.settled < MIN_RANKED ? `ranked after ${MIN_RANKED} calls` : "")
+
 function recordHtml(r) {
   if (!r || !r.settled) return `<div class="record"><b>New</b>no settled calls</div>`
-  return `<div class="record"><b><span class="r">${r.right}</span> – <span class="w">${r.wrong}</span></b>${signed(r.skill)} vs a coin flip${r.rank ? ` · #${r.rank}` : ""}</div>`
+  return `<div class="record" title="Right on ${rightRate(r)} of settled calls; guessing the direction with the same targets would have been right on ${guessRate(r)}."><b><span class="r">${r.right}</span> – <span class="w">${r.wrong}</span></b>${rightRate(r)} right · guessing ${guessRate(r)}${r.rank ? ` · #${r.rank}` : ""}</div>`
 }
 
 function tokenLine(c) {
@@ -302,7 +310,7 @@ function contentHtml(c) {
       const move = ((c.exitPrice - start) / start) * 100
       verdict = `It ended at ${priceText(c.exitPrice, c.quoteSymbol)} (${move >= 0 ? "+" : ""}${move.toFixed(2)}%).`
     }
-    const flip = c.coinFlip == null ? "" : ` A coin flip with the same target ${c.coinFlip === 1 ? "would have been right either way" : c.coinFlip === 0.5 ? "had a 50% chance" : "would have been wrong either way"}.`
+    const flip = c.coinFlip == null ? "" : ` Guessing the direction with the same target ${c.coinFlip === 1 ? "would have been right either way" : c.coinFlip === 0.5 ? "had a 50% chance" : "would have been wrong either way"}.`
     return `<div class="called ${r.up ? "up" : "down"}">
       <div class="dir">CALLED ${r.up ? "▲ UP" : "▼ DOWN"} AT LEAST ${pctMove(r.moveBps)}</div>
       <b>${t && !t.estimated ? `${sign} ${priceText(t.price, c.quoteSymbol)}` : "—"}</b>
@@ -523,10 +531,10 @@ function renderCallers() {
     ? v.items
         .map(
           (c) => `<a class="caller-row" href="#caller/${c.address}">
-        <span class="rank">${c.rank ? `#${c.rank}` : "—"}</span>
+        <span class="rank" title="${c.rank ? "" : `Ranked after ${MIN_RANKED} settled calls`}">${c.rank ? `#${c.rank}` : "—"}</span>
         <div class="who">${avatar(c.address, c.name)}<span class="who-text"><b>${esc(c.name || short(c.address))}</b><span>${short(c.address)}${same(c.address, S.account) ? " · you" : ""}</span></span></div>
         <div class="stat"><b><span style="color:var(--up)">${c.right}</span> – <span style="color:var(--down)">${c.wrong}</span></b><span>right – wrong</span></div>
-        <div class="stat hide-sm"><b>${c.settled ? signed(c.skill) : "—"}</b><span>vs a coin flip</span><div class="bar"><i style="width:${(c.hitRate ?? 0) * 100}%"></i></div></div>
+        <div class="stat hide-sm"><b>${c.settled ? `${rightRate(c)} <small>vs ${guessRate(c)}</small>` : "—"}</b><span>right vs guessing</span><div class="bar"><i style="width:${(c.hitRate ?? 0) * 100}%"></i></div></div>
         <div class="stat hide-sm"><b>${c.avgMoveBps == null ? "—" : pctMove(c.avgMoveBps)}</b><span>average target</span></div>
         <span class="ghost">${c.open ? `${c.open} open` : "Record"}</span>
       </a>`
@@ -543,10 +551,10 @@ function renderProfile() {
   const n = c.settled || 0
   $("profile").innerHTML = `<div class="profile-head">${avatar(c.address, c.name)}<div><h2>${esc(c.name || short(c.address))}</h2><span><a href="${EXPLORER}/address/${c.address}">${c.address}</a>${same(c.address, S.account) ? " · you" : ""}</span></div></div>
     <div class="stats">
-      <div><b>${c.rank ? `#${c.rank}` : "—"}</b><span>rank</span></div>
+      <div><b>${c.rank ? `#${c.rank}` : "—"}</b><span>${c.rank ? "rank" : `ranked after ${MIN_RANKED} settled calls`}</span></div>
       <div><b><span style="color:var(--up)">${c.right ?? 0}</span> – <span style="color:var(--down)">${c.wrong ?? 0}</span></b><span>right – wrong</span></div>
-      <div><b>${n ? signed(c.skill) : "—"}</b><span>more right than a coin flip</span></div>
-      <div><b>${n ? `${c.chance ?? 0} of ${n}` : "—"}</b><span>a coin flip would have got</span></div>
+      <div><b>${n ? rightRate(c) : "—"}</b><span>of settled calls right</span></div>
+      <div><b>${n ? guessRate(c) : "—"}</b><span>guessing the direction would get</span></div>
       <div><b>${c.avgMoveBps == null ? "—" : pctMove(c.avgMoveBps)}</b><span>average target</span></div>
       <div><b>${bnb(c.earned ?? 0)}</b><span>earned from right calls</span></div>
       <div><b>${c.open ?? 0}</b><span>open now</span></div>
@@ -727,6 +735,7 @@ async function connect() {
     await toTestnet()
     S.account = addr
     window.ethereum.on?.("accountsChanged", () => location.reload())
+    setTimeout(() => warmDecryption().catch(() => {}), 1500) // ready before the first unlock
     await refreshWallet()
     renderPost()
     await refreshVisible()
@@ -926,12 +935,21 @@ function getFhevm() {
   return fhevmPromise
 }
 
+// The key this browser receives decrypted values with. Making it takes several seconds, so it starts in the background
+// as soon as a wallet is connected (the page stays responsive), and is ready by the time someone reads a call.
+let transportKeyPromise = null
+function warmDecryption() {
+  transportKeyPromise ??= getFhevm().then((f) => f.generateTransportKeyPair())
+  transportKeyPromise.catch(() => (transportKeyPromise = null))
+  return transportKeyPromise
+}
+
 let permit = null
 async function getPermit(f) {
   if (permit && same(permit.account, S.account) && permit.until > now() + 60) return permit
   await toTestnet()
   const signer = createWalletClient({ account: S.account, chain, transport: custom(window.ethereum) })
-  const transportKeyPair = await f.generateTransportKeyPair()
+  const transportKeyPair = await warmDecryption()
   const startTimestamp = Math.floor(now())
   const signedPermit = await f.signDecryptionPermit({ contractAddresses: [S.market], startTimestamp, durationSeconds: 86400, signerAddress: S.account, signer, transportKeyPair })
   permit = { account: S.account, until: startTimestamp + 86400, transportKeyPair, signedPermit }
@@ -939,15 +957,17 @@ async function getPermit(f) {
 }
 
 async function decryptCall(c, job, base) {
-  job.step(base, "First time only: loads the decryption library.")
+  job.step(base, "First time only: loads the decryption library and makes a key for this browser, a few seconds.")
   const f = await getFhevm()
+  await warmDecryption()
   const signed = permit && same(permit.account, S.account) && permit.until > now() + 60
-  job.step(base + 1, signed ? "Already signed in this session." : "Free: it proves to Zama's key holders that this wallet may read the call. No transaction.")
+  job.step(base + 1, signed ? "Already signed in this session." : "Your wallet asks now. Free: it proves to Zama's key holders that this wallet may read the call. No transaction.")
   const p = await getPermit(f)
-  job.step(base + 2)
-  const dec = async (h) => (await f.decryptValue({ encryptedValue: h, contractAddress: S.market, transportKeyPair: p.transportKeyPair, signedPermit: p.signedPermit })).value
-  const up = Boolean(await dec(c.handles.up))
-  const moveBps = Number(await dec(c.handles.moveBps))
+  job.step(base + 2, "About 5 seconds: Zama's key holders send the call to this browser, encrypted for its key.")
+  // Both values in one request.
+  const [upV, moveV] = await f.decryptValues({ encryptedValues: [c.handles.up, c.handles.moveBps], contractAddress: S.market, transportKeyPair: p.transportKeyPair, signedPermit: p.signedPermit })
+  const up = Boolean(upV.value)
+  const moveBps = Number(moveV.value)
   S.decrypted.set(c.id, { up, moveBps })
   return { up, moveBps }
 }
@@ -972,7 +992,7 @@ function rerenderCurrent() {
 
 async function reveal(id) {
   const c = findCall(id)
-  const job = progress("Reading the call", ["Load decryption", "Sign a free message in your wallet", "Decrypt in this browser"])
+  const job = progress("Reading the call", ["Prepare decryption", "Sign a free message in your wallet", "Decrypt in this browser"])
   try {
     const r = await decryptCall(c, job, 0)
     job.done(followHtml(c, r))
@@ -994,7 +1014,7 @@ async function unlock(id) {
   const tooLittle = balance < price + parseEther("0.0002")
   modal(
     "Unlock this call",
-    `<div class="who">${avatar(c.caller, c.callerName)}<span class="who-text"><b>${esc(c.callerName || short(c.caller))}</b><span>${rec.right ?? 0} right · ${rec.wrong ?? 0} wrong${rec.settled ? ` · ${signed(rec.skill)} vs a coin flip` : ""}</span></span></div>
+    `<div class="who">${avatar(c.caller, c.callerName)}<span class="who-text"><b>${esc(c.callerName || short(c.caller))}</b><span>${rec.right ?? 0} right · ${rec.wrong ?? 0} wrong${rec.settled ? ` · ${rightRate(rec)} right, guessing ${guessRate(rec)}` : ""}</span></span></div>
     <div class="bill">
       <span>${esc(c.asset)} call, ends ${when(c.expiry)}</span><span></span>
       <span class="sub">You pay</span><span class="total">${bnb(c.price)}</span>
@@ -1010,7 +1030,8 @@ async function unlock(id) {
     <button class="primary big" id="payBtn" ${tooLittle ? "disabled" : ""}>Pay ${bnb(c.price)} and unlock</button>`
   )
   $("payBtn").onclick = async () => {
-    const job = progress("Unlocking the call", [`Pay ${bnb(c.price)} (confirm in your wallet)`, "Wait for the block", "Load decryption", "Sign a free message in your wallet", "Decrypt in this browser"])
+    const job = progress("Unlocking the call", [`Pay ${bnb(c.price)} (confirm in your wallet)`, "Wait for the block", "Prepare decryption", "Sign a free message in your wallet", "Decrypt in this browser"])
+    warmDecryption() // in parallel with the payment
     try {
       job.step(0)
       const hash = await write({ functionName: "buy", args: [BigInt(id)], value: price })

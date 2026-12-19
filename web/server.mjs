@@ -252,7 +252,9 @@ function derive() {
     return { ...s, name: idx.names.get(lc(s.address)) || "", settled: n, hitRate: n ? s.right / n : null, lb: wilsonLower(s.right, n), avgMoveBps: s.moveN ? Math.round(s.moveSum / s.moveN) : null, skill: Math.round(s.skill * 10) / 10, chance: Math.round(s.chance * 10) / 10 }
   })
   const ranked = [...idx.callers].sort(byRank)
-  ranked.forEach((c, i) => (c.rank = c.settled ? i + 1 : null))
+  // A rank needs a few settled calls; one lucky or unlucky call says little.
+  ranked.filter((c) => c.settled >= MIN_RANKED).forEach((c, i) => (c.rank = i + 1))
+  for (const c of ranked) if (c.settled < MIN_RANKED) c.rank = null
   const calls = [...idx.calls.values()]
   const sum = (f) => calls.reduce((a, c) => a + f(c), 0)
   for (const t of idx.tokens.values()) t.openCalls = calls.filter((c) => lc(c.token) === lc(t.token) && c.status === "Open" && c.expiry > now).length
@@ -270,7 +272,9 @@ function derive() {
   idx.updatedAt = Date.now()
 }
 
-// Callers rank by how many more calls they got right than a coin flip would have, then by a cautious hit rate.
+// Callers rank by how many more calls they got right than guessing the direction would have, then by a cautious hit
+// rate. Only callers with MIN_RANKED settled calls get a rank.
+const MIN_RANKED = 3
 const byRank = (a, b) => (b.settled ? b.skill : -1e9) - (a.settled ? a.skill : -1e9) || (b.lb ?? -1) - (a.lb ?? -1) || b.settled - a.settled || a.firstAt - b.firstAt
 
 let refreshing = null
