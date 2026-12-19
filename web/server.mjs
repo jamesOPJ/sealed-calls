@@ -10,7 +10,7 @@ import { gzipSync } from "node:zlib"
 import { createPublicClient, http, parseAbi, parseAbiItem, isAddress } from "viem"
 import { bsc, bscTestnet } from "viem/chains"
 import { RPC, MAINNET_RPC, STATUS } from "./src/config.js"
-import { priceReader, isFourMeme } from "../scripts/fourmeme-price.mjs"
+import { priceReader, launchKind, OPENFOUR_PHASE } from "../scripts/fourmeme-price.mjs"
 import { callMeta, callImage, siteImage, html } from "./og.mjs"
 
 const PORT = Number(process.env.PORT || 5058)
@@ -29,8 +29,19 @@ const SUGGESTED = (process.env.SUGGESTED_TOKENS || "0xb64228EBE88E610E7Ae284C04e
 const EVENTS = {
   bought: parseAbiItem("event Bought(uint256 indexed id, address indexed buyer)"),
   refunded: parseAbiItem("event Refunded(uint256 indexed id, address indexed buyer, uint256 amount)"),
-  name: parseAbiItem("event NameSet(address indexed account, string name)")
+  name: parseAbiItem("event NameSet(address indexed account, string name)"),
+  posted: parseAbiItem("event Posted(uint256 indexed id, address indexed caller, address indexed token, uint64 expiry, uint128 price, uint128 bond)"),
+  settling: parseAbiItem("event Settling(uint256 indexed id, int256 entryPrice, int256 exitPrice, bytes32 right)"),
+  resolved: parseAbiItem("event Resolved(uint256 indexed id, uint8 status)")
 }
+// Zama's access list on BNB Chain testnet: who may decrypt which ciphertext. Read to show, per call, who can read it.
+const ACL = "0x9Adac873Ae2f737AF011f0778305Cff0B220ac36"
+const ACL_EVENTS = {
+  allowed: parseAbiItem("event Allowed(address indexed caller, address indexed account, bytes32 handle)"),
+  publicly: parseAbiItem("event AllowedForDecryption(address indexed caller, bytes32[] handlesList)"),
+  delegated: parseAbiItem("event DelegatedForUserDecryption(address indexed delegator, address indexed delegate, address contractAddress, uint64 delegationCounter, uint64 oldExpirationDate, uint64 newExpirationDate)")
+}
+const pushedEvent = parseAbiItem("event Pushed(address indexed token, uint80 indexed roundId, int256 answer, uint64 sourceBlock)")
 const HELPER3 = "0xF251F83e40a78868FcfA3FA4599Dad6494E46034"
 const helperAbi = parseAbi([
   "function getTokenInfo(address token) view returns (uint256 version, address tokenManager, address quote, uint256 lastPrice, uint256 tradingFeeRate, uint256 minTradingFee, uint256 launchTime, uint256 offers, uint256 maxOffers, uint256 funds, uint256 maxFunds, bool liquidityAdded)"
@@ -53,37 +64,59 @@ const idx = {
   refunded: new Set(), // `${id}:${buyer}`
   names: new Map(), // lowercase address -> name
   cursor: START_BLOCK,
+  aclCursor: START_BLOCK,
+  txs: new Map(), // id -> [{ kind, tx, block, account?, amount? }] from the market's events, in order
+  access: new Map(), // lowercase handle -> [{ by, account, tx, block }] from the ACL's Allowed events
+  publicAt: new Map(), // lowercase handle -> { tx, block } from AllowedForDecryption
+  delegations: [], // decryption delegations for this market: [{ delegator, delegate, until, tx, block }]
   callers: [],
   totals: {},
   updatedAt: 0
 }
 const rounds = new Map() // lowercase token -> [{ id, at, price }] sorted by id
 
-// Mainnet facts about a Four.meme token. Name, symbol and quote never change and are read once; whether it has
-// graduated is re-read every 10 minutes.
+// Mainnet facts about a Four.meme token (classic, or launched through OpenFour). Name, symbol and quote never change
+// and are read once; whether it has left its curve is re-read every 10 minutes. Not a Four.meme token: value null, and
+// `notToken` says whether the address is a wallet (no code, or an EIP-7702 delegation) rather than another contract.
 const mainnetCache = new Map()
 async function mainnetToken(token) {
   const key = lc(token)
   const hit = mainnetCache.get(key)
-  if (hit && (hit.value === null ? Date.now() - hit.at < 300_000 : Date.now() - hit.at < 600_000)) return hit.value
+  if (hit && (hit.value === null ? Date.now() - hit.at < 300_000 : Date.now() - hit.at < 600_000)) return hit
   let value = hit?.value ?? null
+  let notToken = hit?.notToken ?? null
   try {
-    const info = await mainnet.readContract({ address: HELPER3, abi: helperAbi, functionName: "getTokenInfo", args: [token] })
-    if (!isFourMeme(info)) value = null
-    else if (value) value = { ...value, graduated: info[11] }
-    else {
-      const [name, symbol] = await Promise.all([
-        mainnet.readContract({ address: token, abi: erc20, functionName: "name" }).catch(() => ""),
-        mainnet.readContract({ address: token, abi: erc20, functionName: "symbol" }).catch(() => "")
-      ])
-      const quoteSymbol = info[2] === ZERO ? "BNB" : await mainnet.readContract({ address: info[2], abi: erc20, functionName: "symbol" }).catch(() => "?")
-      value = { name, symbol, quote: info[2], quoteSymbol, graduated: info[11] }
+    const launch = await launchKind(mainnet, token)
+    if (!launch.kind) {
+      value = null
+      const code = await mainnet.getCode({ address: token }).catch(() => undefined)
+      notToken = !code || code === "0x" || code.startsWith("0xef0100") ? "wallet" : "contract"
+    } else if (launch.kind === "classic") {
+      const info = launch.info
+      if (value) value = { ...value, graduated: info[11] }
+      else {
+        const [name, symbol] = await Promise.all([
+          mainnet.readContract({ address: token, abi: erc20, functionName: "name" }).catch(() => ""),
+          mainnet.readContract({ address: token, abi: erc20, functionName: "symbol" }).catch(() => "")
+        ])
+        const quoteSymbol = info[2] === ZERO ? "BNB" : await mainnet.readContract({ address: info[2], abi: erc20, functionName: "symbol" }).catch(() => "?")
+        value = { source: "classic", name, symbol, quote: info[2], quoteSymbol, graduated: info[11] }
+      }
+    } else {
+      const { cfg, phase } = launch
+      const graduated = phase === OPENFOUR_PHASE.MIGRATED || phase === OPENFOUR_PHASE.MIGRATE_PENDING
+      if (value) value = { ...value, graduated, phase }
+      else {
+        const quoteSymbol = await mainnet.readContract({ address: cfg[9], abi: erc20, functionName: "symbol" }).catch(() => "?")
+        value = { source: "openfour", name: cfg[4], symbol: cfg[5], quote: cfg[9], quoteSymbol: quoteSymbol === "WBNB" ? "BNB" : quoteSymbol, graduated, phase }
+      }
     }
   } catch {
     // keep what we had
   }
-  mainnetCache.set(key, { at: Date.now(), value })
-  return value
+  const entry = { at: Date.now(), value, notToken }
+  mainnetCache.set(key, entry)
+  return entry
 }
 
 // The live mainnet price, for display only (settlement uses the relayed rounds). Cached for a minute.
@@ -120,9 +153,9 @@ async function refreshTokens() {
     t.price = t.livePrice ?? t.relayedPrice ?? null
   })
   await eachLimited(list, 5, async (t) => {
-    const m = await mainnetToken(t.token)
+    const m = (await mainnetToken(t.token)).value
     t.fourMeme = !!m
-    if (m) Object.assign(t, { symbol: m.symbol, name: m.name, quoteSymbol: m.quoteSymbol, graduated: m.graduated, quote: m.quote })
+    if (m) Object.assign(t, { symbol: m.symbol, name: m.name, quoteSymbol: m.quoteSymbol, graduated: m.graduated, quote: m.quote, source: m.source })
   })
   // Live prices for tokens with a running call, and for the first 50 tokens the post form lists.
   const now = Date.now() / 1000
@@ -152,6 +185,8 @@ function toCall(i, c) {
     status: STATUS[c.status],
     entryPrice: c.entryPrice ? wei(c.entryPrice) : null,
     exitPrice: c.exitPrice ? wei(c.exitPrice) : null,
+    entryRaw: c.entryPrice ? String(c.entryPrice) : null,
+    exitRaw: c.exitPrice ? String(c.exitPrice) : null,
     revealed: c.revealed ? { up: c.revealedUp, moveBps: Number(c.revealedMoveBps) } : null,
     handles: { up: c.up, moveBps: c.moveBps, right: c.right }
   }
@@ -175,16 +210,88 @@ async function refreshEvents() {
   const head = await client.getBlockNumber()
   while (idx.cursor <= head) {
     const to = idx.cursor + 4999n > head ? head : idx.cursor + 4999n
-    const [b, r, n] = await Promise.all(Object.values(EVENTS).map((event) => client.getLogs({ address: MARKET, event, fromBlock: idx.cursor, toBlock: to })))
+    const [b, r, n, p, st, rs] = await Promise.all(Object.values(EVENTS).map((event) => client.getLogs({ address: MARKET, event, fromBlock: idx.cursor, toBlock: to })))
+    const note = (l, kind, extra = {}) => {
+      const id = Number(l.args.id)
+      if (!idx.txs.has(id)) idx.txs.set(id, [])
+      idx.txs.get(id).push({ kind, tx: l.transactionHash, block: Number(l.blockNumber), ...extra })
+    }
     for (const l of b) {
       const id = Number(l.args.id)
       if (!idx.buyers.has(id)) idx.buyers.set(id, new Set())
       idx.buyers.get(id).add(lc(l.args.buyer))
+      note(l, "bought", { account: l.args.buyer })
     }
-    for (const l of r) idx.refunded.add(`${Number(l.args.id)}:${lc(l.args.buyer)}`)
+    for (const l of r) idx.refunded.add(`${Number(l.args.id)}:${lc(l.args.buyer)}`), note(l, "refunded", { account: l.args.buyer, amount: wei(l.args.amount) })
     for (const l of n) idx.names.set(lc(l.args.account), l.args.name)
+    for (const l of p) note(l, "posted")
+    for (const l of st) note(l, "settled")
+    for (const l of rs) note(l, "resolved", { status: STATUS[Number(l.args.status)] })
+    for (const list of idx.txs.values()) list.sort((x, y) => x.block - y.block)
     idx.cursor = to + 1n
   }
+}
+
+// Access grants for this market's ciphertexts. Handles are not indexed in the ACL's events, so every Allowed event is
+// read (about a thousand an hour on testnet) and only those for our calls' handles are kept. A handle exists only from
+// its call's posting on, and calls are read before this runs, so no grant for a known call is missed.
+async function refreshAccess(head) {
+  const mine = new Set()
+  for (const c of idx.calls.values()) for (const h of [c.handles.up, c.handles.moveBps]) mine.add(lc(h))
+  while (idx.aclCursor <= head) {
+    const to = idx.aclCursor + 4999n > head ? head : idx.aclCursor + 4999n
+    const [allowed, publicly, delegated] = await Promise.all(Object.values(ACL_EVENTS).map((event) => client.getLogs({ address: ACL, event, fromBlock: idx.aclCursor, toBlock: to })))
+    for (const l of allowed) {
+      const h = lc(l.args.handle)
+      if (!mine.has(h)) continue
+      if (!idx.access.has(h)) idx.access.set(h, [])
+      idx.access.get(h).push({ by: l.args.caller, account: l.args.account, tx: l.transactionHash, block: Number(l.blockNumber) })
+    }
+    for (const l of publicly) for (const h of l.args.handlesList) if (mine.has(lc(h)) && !idx.publicAt.has(lc(h))) idx.publicAt.set(lc(h), { tx: l.transactionHash, block: Number(l.blockNumber) })
+    for (const l of delegated) {
+      if (lc(l.args.contractAddress) !== lc(MARKET)) continue
+      idx.delegations.push({ delegator: l.args.delegator, delegate: l.args.delegate, until: Number(l.args.newExpirationDate), tx: l.transactionHash, block: Number(l.blockNumber) })
+    }
+    idx.aclCursor = to + 1n
+  }
+}
+
+// The receipts of one call: every transaction in order, with the two price rounds it was judged on (matched by token
+// and price in the PriceBook's Pushed events) and the access grants on its ciphertexts.
+const pushedCache = new Map() // lowercase token -> { cursor, logs }
+async function pushesFor(token) {
+  const key = lc(token)
+  const entry = pushedCache.get(key) ?? { cursor: START_BLOCK, logs: [] }
+  const head = await client.getBlockNumber()
+  while (entry.cursor <= head) {
+    const to = entry.cursor + 4999n > head ? head : entry.cursor + 4999n
+    const logs = await client.getLogs({ address: PRICEBOOK, event: pushedEvent, args: { token }, fromBlock: entry.cursor, toBlock: to })
+    entry.logs.push(...logs.map((l) => ({ round: Number(l.args.roundId), answer: l.args.answer, sourceBlock: Number(l.args.sourceBlock), tx: l.transactionHash, block: Number(l.blockNumber) })))
+    entry.cursor = to + 1n
+  }
+  pushedCache.set(key, entry)
+  return entry.logs
+}
+
+async function proofOf(c) {
+  const txs = idx.txs.get(c.id) || []
+  const postedBlock = txs.find((t) => t.kind === "posted")?.block ?? 0
+  const pushes = await pushesFor(c.token)
+  const after = pushes.filter((p) => p.block > postedBlock)
+  const entry = c.entryRaw ? after.find((p) => String(p.answer) === c.entryRaw) : after[0]
+  const exit = c.exitRaw ? after.find((p) => String(p.answer) === c.exitRaw && (!entry || p.block >= entry.block) && p !== entry) ?? after.find((p) => String(p.answer) === c.exitRaw) : null
+  const timeline = [...txs]
+  if (entry) timeline.push({ kind: "start price", tx: entry.tx, block: entry.block, sourceBlock: entry.sourceBlock, price: wei(entry.answer) })
+  if (exit) timeline.push({ kind: "end price", tx: exit.tx, block: exit.block, sourceBlock: exit.sourceBlock, price: wei(exit.answer) })
+  timeline.sort((x, y) => x.block - y.block)
+  const handles = [c.handles.up, c.handles.moveBps].map(lc)
+  const grants = new Map() // account -> first grant
+  for (const h of handles) for (const g of idx.access.get(h) || []) if (!grants.has(lc(g.account))) grants.set(lc(g.account), g)
+  const role = (a) => (lc(a) === lc(MARKET) ? "contract" : lc(a) === lc(c.caller) ? "caller" : idx.buyers.get(c.id)?.has(lc(a)) ? "buyer" : "other")
+  const access = [...grants.values()].map((g) => ({ account: g.account, role: role(g.account), grantedBy: role(g.by) === "contract" ? "contract" : g.by, tx: g.tx, block: g.block }))
+  const delegations = idx.delegations.filter((d) => access.some((a) => lc(a.account) === lc(d.delegator)))
+  const pub = handles.every((h) => idx.publicAt.has(h)) ? idx.publicAt.get(handles[0]) : null
+  return { handles: { up: c.handles.up, moveBps: c.handles.moveBps }, acl: ACL, access, delegations, public: pub, timeline }
 }
 
 // Relayed rounds of each token that has an unsettled call, for the start price the contract will use.
@@ -282,8 +389,10 @@ let refreshing = null
 async function refresh() {
   refreshing ??= (async () => {
     try {
+      const head = await client.getBlockNumber() // ACL events are scanned only up to the block the calls were read at
       await refreshEvents()
       await refreshCalls()
+      await refreshAccess(head)
       await refreshTokens()
       await refreshRounds()
       derive()
@@ -310,6 +419,7 @@ function present(c, viewer) {
     fourMeme: t.fourMeme ?? null,
     tokenName: t.name || "",
     graduated: !!t.graduated,
+    source: t.source || null, // "classic" or "openfour"
     priceNow: t.price ?? null,
     priceAt: t.updatedAt || null,
     coinFlip: FINAL.has(c.status) ? coinFlip(c) : null,
@@ -469,6 +579,16 @@ createServer(async (req, res) => {
     if (url.pathname === "/api/tokens") return sendJson(req, res, 200, { ...base, items: tokenList(url.searchParams) })
     let m = url.pathname.match(/^\/api\/caller\/(0x[0-9a-fA-F]{40})$/)
     if (m) return sendJson(req, res, 200, { ...base, caller: callerSummary(m[1]) })
+    m = url.pathname.match(/^\/api\/call\/(\d{1,9})\/proof$/)
+    if (m) {
+      const c = await callNow(Number(m[1]))
+      if (!c) return sendJson(req, res, 404, { ...base, error: "No call with this number yet." })
+      try {
+        return sendJson(req, res, 200, { ...base, proof: await proofOf(c) })
+      } catch (e) {
+        return sendJson(req, res, 502, { ...base, error: "Could not read the receipts from BNB Chain testnet right now." })
+      }
+    }
     m = url.pathname.match(/^\/api\/call\/(\d{1,9})$/)
     if (m) {
       const c = await callNow(Number(m[1]))
@@ -478,9 +598,9 @@ createServer(async (req, res) => {
     m = url.pathname.match(/^\/api\/token\/(0x[0-9a-fA-F]{40})$/)
     if (m) {
       // Any address: says whether the relay will price it (a Four.meme token on mainnet) and its live price.
-      const fourMeme = process.env.DEMO_FAKE ? null : await mainnetToken(m[1])
-      const price = fourMeme ? await livePrice(m[1]) : null
-      return sendJson(req, res, 200, { ...base, token: m[1], fourMeme, price, openCalls: idx.tokens.get(lc(m[1]))?.openCalls || 0 })
+      const found = process.env.DEMO_FAKE ? { value: null, notToken: null } : await mainnetToken(m[1])
+      const price = found.value ? await livePrice(m[1]) : null
+      return sendJson(req, res, 200, { ...base, token: m[1], fourMeme: found.value, notToken: found.notToken, price, openCalls: idx.tokens.get(lc(m[1]))?.openCalls || 0 })
     }
     return sendJson(req, res, 404, { error: "unknown endpoint" })
   }

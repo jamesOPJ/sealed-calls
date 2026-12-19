@@ -26,7 +26,7 @@ const S = {
   myName: "",
   owed: 0n,
   bought: new Set(), // paid in this session, before the server has indexed it
-  decrypted: new Map(), // call id -> { up, moveBps } read by this wallet
+  decrypted: new Map(), // call id -> { up, moveBps } read in this browser tab (kept across a wallet switch, see rememberRead)
   calls: { status: "open", token: "all", sort: "ending", q: "", items: [], total: 0 },
   callers: { min: 0, sort: "rank", q: "", items: [], total: 0 },
   profile: { address: null, status: "open", items: [], total: 0, info: null, streak: [] },
@@ -115,8 +115,24 @@ async function api(path, params = {}) {
 
 const viewer = () => (S.account ? S.account.toLowerCase() : undefined)
 
+// Calls read in this tab survive a reload, so a buyer can switch to another wallet to trade (the page reloads on an
+// account change) without the call disappearing. Kept in sessionStorage: this tab only, gone when it is closed.
+const READ_KEY = "sealedcalls:read"
+function restoreRead() {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(READ_KEY) || "null")
+    if (saved && same(saved.market, S.market)) for (const [id, r] of Object.entries(saved.calls)) S.decrypted.set(Number(id), r)
+  } catch {}
+}
+function rememberRead() {
+  try {
+    sessionStorage.setItem(READ_KEY, JSON.stringify({ market: S.market, calls: Object.fromEntries(S.decrypted) }))
+  } catch {}
+}
+
 async function loadSummary() {
   S.summary = await api("/api/summary")
+  if (!S.decrypted.size) restoreRead()
   renderKpis()
   renderTokenFilter()
   renderPost()
@@ -290,7 +306,7 @@ function recordHtml(r) {
 
 function tokenLine(c) {
   const link = c.token ? `<a class="token-link" href="${fourMemeTokenUrl(c.token)}" target="_blank" rel="noopener" title="${esc(c.tokenName)} on four.meme">${esc(c.asset)}</a>` : esc(c.asset)
-  return `<span class="asset">${link}</span><span class="quote">/ ${esc(c.quoteSymbol)}</span>${c.graduated ? `<span class="tag">on PancakeSwap</span>` : ""}`
+  return `<span class="asset">${link}</span><span class="quote">/ ${esc(c.quoteSymbol)}</span>${c.source === "openfour" ? `<span class="tag" title="Launched through OpenFour, Four.meme's launch contracts">OpenFour</span>` : ""}${c.graduated ? `<span class="tag">${c.source === "openfour" ? "left its curve" : "on PancakeSwap"}</span>` : ""}`
 }
 
 // The call's content: decrypted by this wallet, published after settlement, or still sealed.
@@ -354,13 +370,14 @@ function callCard(c, { hideCaller = false } = {}) {
   if (!live && (c.status === "Open" || c.status === "Settling")) outcome = `<div class="result wait">Ended. Result in a few minutes<small>Waiting for the first price after the end, then the result and the call are published.</small></div>`
 
   let foot
-  if (live && !mine && !paid) {
+  if (live && !mine && !paid && !decrypted) {
     foot = `<button class="primary unlock" data-unlock="${c.id}"><span>Unlock this call</span><span>${bnb(c.price)}</span></button>
       <p>Full refund if it is not at its target when it ends · ${c.buyers} unlocked · caller's bond ${bnb(c.bond)}</p>`
   } else if ((mine || paid) && live && !decrypted) {
     foot = `<div class="row"><button class="ghost" data-reveal="${c.id}">${mine ? "Show my call" : "Show the call"}</button></div><p>${mine ? "Your call" : `You paid ${bnb(c.price)}`} · ${c.buyers} unlocked</p>`
-  } else if ((mine || paid) && live) {
-    foot = `<div class="row"><button class="ghost" data-trade="${c.id}">Trade it on Four.meme</button></div><p>${mine ? `Your call · ${c.buyers} unlocked` : `You paid ${bnb(c.price)} · refunded if it misses`}</p>`
+  } else if (live && decrypted) {
+    // Also for a wallet that did not pay, when the call was read in this tab: the buyer switched wallets to trade.
+    foot = `<div class="row"><button class="ghost" data-trade="${c.id}">Trade it on Four.meme</button></div><p>${mine ? `Your call · ${c.buyers} unlocked` : paid ? `You paid ${bnb(c.price)} · refunded if it misses` : "Read in this tab with another wallet · trade from this one"}</p>`
   } else {
     foot = `<p>${c.buyers} unlocked · price ${bnb(c.price)}</p>`
   }
@@ -480,9 +497,105 @@ function renderSingle() {
       <button class="primary" id="singleShare">Share this call</button>
       <a class="ghost" href="#caller/${c.caller}">All calls by ${esc(name)}</a>
       <a class="ghost" href="#calls">More open calls</a>
+      <section class="proof" id="proof" aria-live="polite"><h3>Check it yourself</h3><p class="msg">Reading the receipts from BNB Chain…</p></section>
     </div>`
   $("singleShare").onclick = () => shareCall(c)
   wireCards($("callView"))
+  loadProof(c)
+}
+
+// ---------------------------------------------------------------- "check it yourself": access list and receipts
+
+const aclAbi = parseAbi(["function isAllowed(bytes32 handle, address account) view returns (bool)", "function isAllowedForDecryption(bytes32 handle) view returns (bool)"])
+const txLink = (tx, text = "tx") => `<a href="${EXPLORER}/tx/${tx}" target="_blank" rel="noopener">${text}</a>`
+const addrLink = (a) => `<a href="${EXPLORER}/address/${a}" target="_blank" rel="noopener">${short(a)}</a>`
+
+async function loadProof(c) {
+  let d
+  try {
+    d = (await api(`/api/call/${c.id}/proof`)).proof
+  } catch (e) {
+    if ($("proof")) $("proof").innerHTML = `<h3>Check it yourself</h3><p class="msg bad">${esc(e.message)}</p>`
+    return
+  }
+  if (!$("proof") || S.single.call?.id !== c.id) return
+  const roleText = { caller: "caller", buyer: "paid to read it", contract: "the Sealed Calls contract", other: "added by someone who could read it" }
+  const access = d.access
+    .map((a) => `<li>${addrLink(a.account)} <span class="role">${roleText[a.role]}${a.role === "other" ? ` (${addrLink(a.grantedBy)})` : ""}</span> ${txLink(a.tx, "grant")}</li>`)
+    .join("")
+  const delegations = d.delegations.map((x) => `<li>${addrLink(x.delegate)} <span class="role">decryption delegated by ${addrLink(x.delegator)} until ${when(x.until)}</span> ${txLink(x.tx)}</li>`).join("")
+  const status = d.public
+    ? `<p><b>Public now.</b> Since ${txLink(d.public.tx, "this transaction")} anyone can decrypt it through Zama's public decryption, and the contract has stored it in the clear.</p>`
+    : `<p><b>Not public.</b> Only the addresses below are on Zama's access list for its two ciphertexts. Anyone on the list can add others (as a buyer can pass on a screenshot); such additions show up here too.</p>`
+  const kinds = { posted: "Posted, encrypted", "start price": "Start price relayed", "end price": "End price relayed", bought: "Unlocked by", settled: "Judged on the encrypted call", resolved: "Result and call published", refunded: "Refunded to" }
+  const timeline = d.timeline
+    .map((t) => {
+      let what = kinds[t.kind] || t.kind
+      if (t.kind === "bought" || t.kind === "refunded") what += ` ${addrLink(t.account)}${t.amount ? ` (${bnb(t.amount)})` : ""}`
+      if (t.kind === "resolved") what = t.status === "Void" ? "Voided: everyone refunded" : `Result published: ${t.status.toUpperCase()}`
+      if (t.price != null) what += ` ${priceText(t.price, c.quoteSymbol)} (mainnet block <a href="${MAINNET_EXPLORER}/block/${t.sourceBlock}" target="_blank" rel="noopener">${t.sourceBlock}</a>)`
+      return `<li>${what} · ${txLink(t.tx)}</li>`
+    })
+    .join("")
+  let verdict = ""
+  if (c.revealed && c.entryPrice && c.exitPrice) {
+    const m = c.revealed.moveBps / 10000
+    const target = c.entryPrice * (1 + (c.revealed.up ? m : -m))
+    const ok = c.revealed.up ? c.exitPrice >= target : c.exitPrice <= target
+    verdict = `<p class="verdict">Called ${c.revealed.up ? "up" : "down"} at least ${pctMove(c.revealed.moveBps)} from ${priceText(c.entryPrice, c.quoteSymbol)}: target ${c.revealed.up ? "≥" : "≤"} ${priceText(target, c.quoteSymbol)}. End ${priceText(c.exitPrice, c.quoteSymbol)} → ${ok ? "right" : "wrong"}.</p>`
+  }
+  $("proof").innerHTML = `<h3>Check it yourself</h3>
+    <h4>Who can read this call</h4>
+    ${status}
+    <ul class="proof-list">${access || "<li>No grants found yet.</li>"}${delegations}</ul>
+    <div class="proof-try">
+      <label class="field">Is this address allowed? <input id="aclAddr" placeholder="0x… any address" value="${esc(S.account || "")}" autocomplete="off" spellcheck="false"></label>
+      <button class="ghost" id="aclCheck">Ask the access list on BNB Chain</button>
+      <div class="msg" id="aclOut"></div>
+    </div>
+    ${c.revealed && d.public ? `<div class="proof-try"><button class="ghost" id="pubDecrypt">Decrypt it publicly yourself</button><div class="msg" id="pubOut">Asks Zama's key holders in this browser, no wallet needed, and compares with what the contract stored.</div></div>` : ""}
+    <h4>Receipts</h4>
+    <ol class="proof-list">${timeline}</ol>
+    ${verdict}
+    <p class="msg">Ciphertexts: direction <code>${short(d.handles.up)}</code>, move <code>${short(d.handles.moveBps)}</code>. Access list: ${addrLink(d.acl)}.</p>`
+  $("aclCheck").onclick = async () => {
+    const who = $("aclAddr").value.trim()
+    const out = $("aclOut")
+    if (!isAddress(who)) return (out.textContent = "Enter an address (0x…).")
+    out.textContent = "Reading the access list on BNB Chain testnet…"
+    try {
+      const [up, move, pub] = await publicClient.multicall({
+        contracts: [
+          { address: d.acl, abi: aclAbi, functionName: "isAllowed", args: [d.handles.up, who] },
+          { address: d.acl, abi: aclAbi, functionName: "isAllowed", args: [d.handles.moveBps, who] },
+          { address: d.acl, abi: aclAbi, functionName: "isAllowedForDecryption", args: [d.handles.up] }
+        ],
+        allowFailure: false
+      })
+      out.innerHTML = pub
+        ? `Public: anyone can decrypt it now.`
+        : up && move
+          ? `<b>Allowed.</b> ${short(who)} is on the access list for both ciphertexts and can decrypt the call with a signed permit.`
+          : `<b>Not allowed.</b> ${short(who)} is not on the access list${up || move ? " for both ciphertexts" : ""}, and the call is not public: Zama's key holders will not decrypt it for this address.`
+    } catch (e) {
+      out.textContent = errText(e)
+    }
+  }
+  if ($("pubDecrypt"))
+    $("pubDecrypt").onclick = async () => {
+      const out = $("pubOut")
+      out.textContent = "Loading decryption (first time only, a few seconds)…"
+      try {
+        const f = await getFhevm()
+        out.textContent = "Asking Zama's key holders…"
+        const res = await f.decryptPublicValuesWithSignatures({ encryptedValues: [d.handles.up, d.handles.moveBps] })
+        const [up, move] = res.clearValues.map((v) => v.value)
+        const same2 = Boolean(up) === c.revealed.up && Number(move) === c.revealed.moveBps
+        out.innerHTML = `Decrypted: <b>${up ? "up" : "down"} at least ${pctMove(Number(move))}</b>, signed by Zama's key holders. ${same2 ? "Matches what the contract stored." : "Does not match what the contract stored."}`
+      } catch (e) {
+        out.textContent = errText(e)
+      }
+    }
 }
 
 // ---------------------------------------------------------------- render: calls
@@ -588,17 +701,19 @@ async function searchTokens() {
   const q = $("fTokenSearch").value.trim()
   const box = $("fTokenResults")
   const list = S.summary.tokens.filter((t) => !q || t.symbol.toLowerCase().includes(q.toLowerCase()) || (t.name || "").toLowerCase().includes(q.toLowerCase()) || t.token.toLowerCase().startsWith(q.toLowerCase()))
-  let html = list.slice(0, 8).map((t) => `<button type="button" class="token-opt" data-token="${t.token}"><b>${esc(t.symbol)}</b> <span>/ ${esc(t.quoteSymbol)}</span> <small>${esc(t.name || "")} · now ${priceText(t.price, t.quoteSymbol)}${t.openCalls ? ` · ${t.openCalls} open` : ""}</small></button>`).join("")
+  let html = list.slice(0, 8).map((t) => `<button type="button" class="token-opt" data-token="${t.token}"><b>${esc(t.symbol)}</b> <span>/ ${esc(t.quoteSymbol)}</span> <small>${esc(t.name || "")}${t.source === "openfour" ? " · OpenFour" : ""} · now ${priceText(t.price, t.quoteSymbol)}${t.openCalls ? ` · ${t.openCalls} open` : ""}</small></button>`).join("")
   let pasted = null
   if (isAddress(q) && !list.some((t) => same(t.token, q))) {
     box.innerHTML = `<div class="msg">Checking this address on Four.meme…</div>`
     try {
       const d = await api(`/api/token/${q}`)
       if ($("fTokenSearch").value.trim() !== q) return
-      if (!d.fourMeme) html = `<div class="msg bad">This is not a Four.meme token on BNB Chain mainnet, so the price relay will not price it.</div>`
+      if (!d.fourMeme && d.notToken === "wallet") html = `<div class="msg bad">This is a wallet address, not a token. On four.meme, open the token's page and copy its contract address (CA), or the address after <code>four.meme/token/</code> in the page's link.</div>`
+      else if (!d.fourMeme) html = `<div class="msg bad">This contract is not a Four.meme token on BNB Chain mainnet (classic or OpenFour), so the price relay will not price it.</div>`
       else {
-        pasted = { token: q, symbol: d.fourMeme.symbol, name: d.fourMeme.name, quoteSymbol: d.fourMeme.quoteSymbol, graduated: d.fourMeme.graduated, price: d.price, openCalls: d.openCalls }
-        html = `<button type="button" class="token-opt" data-token="${q}"><b>${esc(pasted.symbol)}</b> <span>/ ${esc(pasted.quoteSymbol)}</span> <small>${esc(pasted.name)} · ${pasted.graduated ? "on PancakeSwap" : "on the bonding curve"} · now ${priceText(pasted.price, pasted.quoteSymbol)}</small></button>`
+        pasted = { token: q, symbol: d.fourMeme.symbol, name: d.fourMeme.name, quoteSymbol: d.fourMeme.quoteSymbol, graduated: d.fourMeme.graduated, source: d.fourMeme.source, price: d.price, openCalls: d.openCalls }
+        const where = pasted.source === "openfour" ? (pasted.graduated ? "OpenFour, left its curve" : "OpenFour, on its curve") : pasted.graduated ? "on PancakeSwap" : "on the bonding curve"
+        html = `<button type="button" class="token-opt" data-token="${q}"><b>${esc(pasted.symbol)}</b> <span>/ ${esc(pasted.quoteSymbol)}</span> <small>${esc(pasted.name)} · ${where} · now ${priceText(pasted.price, pasted.quoteSymbol)}</small></button>`
       }
     } catch (e) {
       html = `<div class="msg bad">${esc(e.message)}</div>`
@@ -864,8 +979,9 @@ function tradeModal(c) {
   const r = c.revealed || S.decrypted.get(c.id)
   const up = r ? r.up : true
   const links = `<a class="ghost" href="${fourMemeTokenUrl(c.token)}" target="_blank" rel="noopener">Open on four.meme</a>${c.graduated ? ` <a class="ghost" href="${pancakeSwapUrl(c.token)}" target="_blank" rel="noopener">Swap on PancakeSwap</a>` : ""}`
-  const warning = `<p class="warn"><b>Mainnet, real BNB.</b> This trades on BNB Chain mainnet, not the testnet the calls run on. <b>Use a different wallet</b> from the one that unlocked this call: buyers' addresses are public, so a buy right after unlocking tells anyone watching which way the call goes.</p>`
-  const inApp = up && !c.graduated && c.quoteSymbol === "BNB"
+  const warning = `<p class="warn"><b>Mainnet, real BNB.</b> This trades on BNB Chain mainnet, not the testnet the calls run on. <b>Use a different wallet</b> from the one that unlocked this call: buyers' addresses are public, so a buy right after unlocking tells anyone watching which way the call goes. To switch, change the account in your wallet: this tab keeps the call you read until you close it.</p>`
+  // In-app buys only through classic Four.meme's TokenManager2; OpenFour tokens open on four.meme.
+  const inApp = up && !c.graduated && c.quoteSymbol === "BNB" && c.source !== "openfour"
   modal(
     `Trade ${c.asset} on Four.meme`,
     `${warning}
@@ -875,7 +991,7 @@ function tradeModal(c) {
       <div class="msg" id="tEstimate">Estimating…</div>
       <button class="primary big" id="tBuy">Buy ${esc(c.asset)} on Four.meme</button>
       <p class="msg">Buys on the token's bonding curve through Four.meme's own contract, with at most 5% slippage.</p>`
-        : `<p>${up ? (c.graduated ? `${esc(c.asset)} has left the bonding curve and trades on PancakeSwap.` : `${esc(c.asset)} is priced in ${esc(c.quoteSymbol)}; trade it on four.meme.`) : `This is a down call. Four.meme has no short selling: holders can sell there.`}</p>`
+        : `<p>${up ? (c.source === "openfour" ? `${esc(c.asset)} was launched through OpenFour; trade it on four.meme.` : c.graduated ? `${esc(c.asset)} has left the bonding curve and trades on PancakeSwap.` : `${esc(c.asset)} is priced in ${esc(c.quoteSymbol)}; trade it on four.meme.`) : `This is a down call. Four.meme has no short selling: holders can sell there.`}</p>`
     }
     <p>${links}</p>`
   )
@@ -968,6 +1084,7 @@ async function decryptCall(c, job, base) {
   const up = Boolean(upV.value)
   const moveBps = Number(moveV.value)
   S.decrypted.set(c.id, { up, moveBps })
+  rememberRead()
   return { up, moveBps }
 }
 

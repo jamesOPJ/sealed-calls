@@ -5,12 +5,13 @@
 // - every round records the mainnet block it was read at, so anyone can re-read that block and compare;
 // - all tokens due in a loop go in one transaction, read at one mainnet block;
 // - there is no list of tokens: any token address can be called. The relay prices it only if it is a Four.meme token
-//   on mainnet. A token it never prices gets no rounds, and the contract voids and refunds its calls after 2 hours.
+//   on mainnet (classic, or launched through OpenFour). A token it never prices gets no rounds, and the contract voids
+//   and refunds its calls after 2 hours.
 import { readFileSync, writeFileSync, existsSync } from "node:fs"
 import { createPublicClient, http } from "viem"
 import { bsc } from "viem/chains"
 import { MARKET, PRICEBOOK, marketAbi, priceBookAbi, publicClient, walletFor, accountFor, send } from "./lib.mjs"
-import { priceReader, isFourMeme, HELPER3, helperAbi } from "./fourmeme-price.mjs"
+import { priceReader, launchKind } from "./fourmeme-price.mjs"
 
 const MAINNET_RPC = process.env.MAINNET_RPC || "https://bsc-rpc.publicnode.com"
 const LOOP_MS = Number(process.env.RELAY_LOOP_MS || 15_000)
@@ -27,7 +28,9 @@ const log = (...a) => console.log(new Date().toISOString(), ...a)
 const short = (e) => String(e.shortMessage || e.message).split("\n")[0].slice(0, 160)
 
 const state = existsSync(STATE) ? JSON.parse(readFileSync(STATE)) : {}
-state.rejected ??= {} // token -> reason, for addresses that are not Four.meme tokens (never priced)
+state.rejected ??= {} // token -> { reason, at }: addresses that are not Four.meme tokens, skipped for REJECT_TTL
+const REJECT_TTL = 6 * 3600 * 1000 // looked at again after this, in case Four.meme starts knowing them (as OpenFour did)
+for (const [t, r] of Object.entries(state.rejected)) if (typeof r !== "object" || Date.now() - r.at > REJECT_TTL) delete state.rejected[t]
 state.pools ??= {}
 const save = () => writeFileSync(STATE, JSON.stringify(state, null, 1))
 const pools = { get: (k) => state.pools[k], set: (k, v) => ((state.pools[k] = v), save()) }
@@ -46,7 +49,7 @@ async function tokensNeedingARound() {
       for (const c of calls) if (c.status === 0 && now <= c.expiry + MAX_ROUND_DELAY) open.push(c)
     }
   }
-  const tokens = [...new Set(open.map((c) => c.token.toLowerCase()))].filter((t) => !state.rejected[t])
+  const tokens = [...new Set(open.map((c) => c.token.toLowerCase()))].filter((t) => !(state.rejected[t] && Date.now() - state.rejected[t].at < REJECT_TTL))
   if (!tokens.length) return []
   const latest = await publicClient.multicall({ contracts: tokens.map((t) => ({ address: PRICEBOOK, abi: priceBookAbi, functionName: "latestRoundData", args: [t] })), allowFailure: false })
   const due = []
@@ -68,9 +71,8 @@ async function pushDue() {
   const answers = []
   for (const { token, why } of due) {
     try {
-      const info = await mainnet.readContract({ address: HELPER3, abi: helperAbi, functionName: "getTokenInfo", args: [token], blockNumber: block })
-      if (!isFourMeme(info)) {
-        state.rejected[token] = "not a Four.meme token"
+      if (!(await launchKind(mainnet, token, block)).kind) {
+        state.rejected[token] = { reason: "not a Four.meme token", at: Date.now() }
         save()
         log("not a Four.meme token, never priced:", token)
         continue
