@@ -10,6 +10,7 @@ import { gzipSync } from "node:zlib"
 import { createPublicClient, http, parseAbi, parseAbiItem, isAddress } from "viem"
 import { bsc, bscTestnet } from "viem/chains"
 import { RPC, MAINNET_RPC, STATUS } from "./src/config.js"
+import { priceReader, isFourMeme } from "../scripts/fourmeme-price.mjs"
 
 const PORT = Number(process.env.PORT || 5058)
 const MARKET = process.env.MARKET_ADDRESS
@@ -33,6 +34,7 @@ const helperAbi = parseAbi([
 const erc20 = parseAbi(["function symbol() view returns (string)", "function name() view returns (string)", "function decimals() view returns (uint8)"])
 const client = createPublicClient({ chain: bscTestnet, transport: http(RPC, { timeout: 20_000 }) })
 const mainnet = createPublicClient({ chain: bsc, transport: http(MAINNET_RPC, { timeout: 20_000 }) })
+const mainnetPrice = priceReader(mainnet)
 const FINAL = new Set(["Right", "Wrong"])
 const ZERO = "0x0000000000000000000000000000000000000000"
 const wei = (v) => Number(v) / 1e18
@@ -53,27 +55,53 @@ const idx = {
 }
 const rounds = new Map() // lowercase feed -> [{ id, at, price }] sorted by id
 
-// Mainnet facts about a Four.meme token: quote currency, graduated or not, name. Cached for 5 minutes.
+// Mainnet facts about a Four.meme token. Name, symbol and quote never change and are read once; whether it has
+// graduated is re-read every 10 minutes.
 const mainnetCache = new Map()
 async function mainnetToken(token) {
-  const hit = mainnetCache.get(lc(token))
-  if (hit && Date.now() - hit.at < 300_000) return hit.value
-  let value = null
+  const key = lc(token)
+  const hit = mainnetCache.get(key)
+  if (hit && (hit.value === null ? Date.now() - hit.at < 300_000 : Date.now() - hit.at < 600_000)) return hit.value
+  let value = hit?.value ?? null
   try {
     const info = await mainnet.readContract({ address: HELPER3, abi: helperAbi, functionName: "getTokenInfo", args: [token] })
-    if (info[0] > 0n && info[3] > 0n) {
+    if (!isFourMeme(info)) value = null
+    else if (value) value = { ...value, graduated: info[11] }
+    else {
       const [name, symbol] = await Promise.all([
         mainnet.readContract({ address: token, abi: erc20, functionName: "name" }).catch(() => ""),
         mainnet.readContract({ address: token, abi: erc20, functionName: "symbol" }).catch(() => "")
       ])
       const quoteSymbol = info[2] === ZERO ? "BNB" : await mainnet.readContract({ address: info[2], abi: erc20, functionName: "symbol" }).catch(() => "?")
-      value = { name, symbol, quote: info[2], quoteSymbol, graduated: info[11], manager: info[1], launchTime: Number(info[6]), funds: wei(info[9]), maxFunds: wei(info[10]) }
+      value = { name, symbol, quote: info[2], quoteSymbol, graduated: info[11] }
     }
   } catch {
-    value = null
+    // keep what we had
   }
-  mainnetCache.set(lc(token), { at: Date.now(), value })
+  mainnetCache.set(key, { at: Date.now(), value })
   return value
+}
+
+// The live mainnet price, for display only (settlement uses the relayed rounds). Cached for a minute.
+const liveCache = new Map()
+async function livePrice(token) {
+  const hit = liveCache.get(lc(token))
+  if (hit && Date.now() - hit.at < 60_000) return hit.price
+  try {
+    const price = wei(await mainnetPrice(token))
+    liveCache.set(lc(token), { at: Date.now(), price })
+    return price
+  } catch {
+    return hit?.price ?? null
+  }
+}
+
+// Runs fn over items, at most `limit` at a time.
+async function eachLimited(items, limit, fn) {
+  const queue = [...items]
+  await Promise.all(Array.from({ length: Math.min(limit, queue.length) }, async () => {
+    while (queue.length) await fn(queue.shift())
+  }))
 }
 
 async function refreshTokens() {
@@ -88,12 +116,21 @@ async function refreshTokens() {
   if (!list.length) return
   const latest = await client.multicall({ contracts: list.map((t) => ({ address: t.feed, abi: feedAbi, functionName: "latestRoundData" })), allowFailure: true })
   list.forEach((t, k) => {
-    if (latest[k].status === "success") Object.assign(t, { price: wei(latest[k].result[1]), updatedAt: Number(latest[k].result[3]), roundId: Number(latest[k].result[0]) })
+    if (latest[k].status === "success") Object.assign(t, { relayedPrice: wei(latest[k].result[1]), updatedAt: Number(latest[k].result[3]), roundId: Number(latest[k].result[0]) })
+    t.price = t.livePrice ?? t.relayedPrice ?? null
   })
-  for (const t of list) {
+  // Live prices for tokens with a running call, and for the first 50 tokens the post form lists.
+  const now = Date.now() / 1000
+  const running = new Set([...idx.calls.values()].filter((c) => c.status === "Open" && c.expiry > now).map((c) => lc(c.feed)))
+  const shown = new Set(tokenList(new URLSearchParams()).map((t) => lc(t.feed)))
+  await eachLimited(list, 5, async (t) => {
     const m = await mainnetToken(t.token)
     if (m) Object.assign(t, { name: m.name, quoteSymbol: m.quoteSymbol, graduated: m.graduated, quote: m.quote })
-  }
+    if (running.has(lc(t.feed)) || shown.has(lc(t.feed))) {
+      const p = await livePrice(t.token)
+      if (p != null) t.livePrice = p
+    }
+  })
 }
 
 function toCall(i, c) {
@@ -155,7 +192,7 @@ async function refreshRounds() {
   for (const t of idx.tokens.values()) {
     if (!open.some((c) => lc(c.feed) === lc(t.feed)) || !t.roundId) continue
     const list = rounds.get(lc(t.feed)) ?? []
-    const from = list.length ? list[list.length - 1].id + 1 : Math.max(1, t.roundId - 600)
+    const from = list.length ? list[list.length - 1].id + 1 : Math.max(1, t.roundId - 200)
     const ids = []
     for (let r = from; r <= t.roundId; r++) ids.push(r)
     for (let k = 0; k < ids.length; k += 200) {
@@ -167,18 +204,11 @@ async function refreshRounds() {
   }
 }
 
+// The start price the contract will use: the first relayed round after posting.
 function livePath(c) {
   const list = rounds.get(lc(c.feed))
-  if (!list || !list.length) return {}
-  const k0 = list.findIndex((r) => r.at > c.postedAt)
-  if (k0 < 0) return {}
-  let high = list[k0].price
-  let low = list[k0].price
-  for (let k = k0 + 1; k < list.length && list[k].at <= c.expiry; k++) {
-    high = Math.max(high, list[k].price)
-    low = Math.min(low, list[k].price)
-  }
-  return { startPreview: list[k0].price, observedHigh: high, observedLow: low }
+  const first = list?.find((r) => r.at > c.postedAt)
+  return first ? { startPreview: first.price } : {}
 }
 
 function wilsonLower(right, n) {

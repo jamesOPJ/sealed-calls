@@ -338,7 +338,8 @@ function callCard(c, { hideCaller = false } = {}) {
   const start = startOf(c)
   let path = ""
   if (live && start) {
-    path = `<div class="range"><div>Start<b>${fmtP(start)}</b></div><div>High<b>${fmtP(Math.max(c.observedHigh ?? start, start))}</b></div><div>Low<b>${fmtP(Math.min(c.observedLow ?? start, start))}</b></div><div>Now<b>${fmtP(c.priceNow)}</b></div></div>`
+    const move = c.priceNow ? ((c.priceNow - start) / start) * 100 : null
+    path = `<div class="range two"><div>Start<b>${fmtP(start)}</b></div><div>Now<b>${fmtP(c.priceNow)}${move == null ? "" : ` <small>${move >= 0 ? "+" : ""}${move.toFixed(1)}%</small>`}</b></div></div>`
   } else if (!live && start && c.exitPrice) {
     path = `<div class="range two"><div>Start<b>${fmtP(start)}</b></div><div>End<b>${fmtP(c.exitPrice)}</b></div></div>`
   }
