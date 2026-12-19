@@ -52,7 +52,7 @@ What you trust: that the relay copies honestly and keeps running. If it stops, c
 |---|---|
 | Every call counts, sold or not; the contract keeps the score (`recordOf`) | Showing only the winners |
 | A posting fee on every call; the bond of a sold wrong call is burned | Spamming calls to find lucky streaks; selling calls you do not stand behind |
-| Each caller's hit rate is shown next to what guessing the direction would have scored with the same targets (checked against the real start and end prices); callers are ranked by calls right beyond guessing, after 3 settled calls | Padding a record with targets that would have come true either way; a rank from one lucky call |
+| The ranking takes out luck: when a token moved as far as the target (checked against the real start and end prices), a coin picks the right direction half the time, so callers rank by how many more calls they got right than that, after 3 settled calls. A caller's page splits the record into "direction right, when the token moved that far" and "targets the token reached" | Padding a record with easy targets; a rank from one lucky call |
 | One running call per caller per token | Posting up and down at once and showing the winner |
 | The start price is the first relayed price *after* posting | Posting after the market moved |
 | The settlement rounds are checked on-chain to be the first after posting and after the end | Picking a convenient price |

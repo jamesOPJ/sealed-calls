@@ -277,17 +277,15 @@ function renderKpis() {
     .join("")
 }
 
-// A record next to what guessing would have done: for each settled call, the chance that a random direction with the
-// same target would have come true (from the real start and end prices), averaged.
+// A record splits into two questions a buyer can judge: did the token move as far as the target (either way), and when
+// it did, did the caller pick the right direction (a coin would pick it half the time). A right call needs both.
 const MIN_RANKED = 3
 const pct0 = (x) => `${Math.round(x * 100)}%`
 const rightRate = (r) => pct0(r.right / r.settled)
-const guessRate = (r) => pct0((r.chance ?? 0) / r.settled)
-const rankText = (r) => (r.rank ? `#${r.rank}` : r.settled < MIN_RANKED ? `ranked after ${MIN_RANKED} calls` : "")
 
 function recordHtml(r) {
   if (!r || !r.settled) return `<div class="record"><b>New</b>no settled calls</div>`
-  return `<div class="record" title="Right on ${rightRate(r)} of settled calls; guessing the direction with the same targets would have been right on ${guessRate(r)}."><b><span class="r">${r.right}</span> – <span class="w">${r.wrong}</span></b>${rightRate(r)} right · guessing ${guessRate(r)}${r.rank ? ` · #${r.rank}` : ""}</div>`
+  return `<div class="record"><b><span class="r">${r.right}</span> – <span class="w">${r.wrong}</span></b>${rightRate(r)} right${r.rank ? ` · #${r.rank}` : ""}</div>`
 }
 
 function tokenLine(c) {
@@ -310,7 +308,7 @@ function contentHtml(c) {
       const move = ((c.exitPrice - start) / start) * 100
       verdict = `It ended at ${priceText(c.exitPrice, c.quoteSymbol)} (${move >= 0 ? "+" : ""}${move.toFixed(2)}%).`
     }
-    const flip = c.coinFlip == null ? "" : ` Guessing the direction with the same target ${c.coinFlip === 1 ? "would have been right either way" : c.coinFlip === 0.5 ? "had a 50% chance" : "would have been wrong either way"}.`
+    const flip = c.coinFlip == null ? "" : c.coinFlip > 0 ? " The token moved past the target, so the direction decided it." : " The token did not move as far as the target either way."
     return `<div class="called ${r.up ? "up" : "down"}">
       <div class="dir">CALLED ${r.up ? "▲ UP" : "▼ DOWN"} AT LEAST ${pctMove(r.moveBps)}</div>
       <b>${t && !t.estimated ? `${sign} ${priceText(t.price, c.quoteSymbol)}` : "—"}</b>
@@ -534,7 +532,7 @@ function renderCallers() {
         <span class="rank" title="${c.rank ? "" : `Ranked after ${MIN_RANKED} settled calls`}">${c.rank ? `#${c.rank}` : "—"}</span>
         <div class="who">${avatar(c.address, c.name)}<span class="who-text"><b>${esc(c.name || short(c.address))}</b><span>${short(c.address)}${same(c.address, S.account) ? " · you" : ""}</span></span></div>
         <div class="stat"><b><span style="color:var(--up)">${c.right}</span> – <span style="color:var(--down)">${c.wrong}</span></b><span>right – wrong</span></div>
-        <div class="stat hide-sm"><b>${c.settled ? `${rightRate(c)} <small>vs ${guessRate(c)}</small>` : "—"}</b><span>right vs guessing</span><div class="bar"><i style="width:${(c.hitRate ?? 0) * 100}%"></i></div></div>
+        <div class="stat hide-sm"><b>${c.settled ? rightRate(c) : "—"}</b><span>of calls right</span><div class="bar"><i style="width:${(c.hitRate ?? 0) * 100}%"></i></div></div>
         <div class="stat hide-sm"><b>${c.avgMoveBps == null ? "—" : pctMove(c.avgMoveBps)}</b><span>average target</span></div>
         <span class="ghost">${c.open ? `${c.open} open` : "Record"}</span>
       </a>`
@@ -554,7 +552,8 @@ function renderProfile() {
       <div><b>${c.rank ? `#${c.rank}` : "—"}</b><span>${c.rank ? "rank" : `ranked after ${MIN_RANKED} settled calls`}</span></div>
       <div><b><span style="color:var(--up)">${c.right ?? 0}</span> – <span style="color:var(--down)">${c.wrong ?? 0}</span></b><span>right – wrong</span></div>
       <div><b>${n ? rightRate(c) : "—"}</b><span>of settled calls right</span></div>
-      <div><b>${n ? guessRate(c) : "—"}</b><span>guessing the direction would get</span></div>
+      <div title="Of the calls where the token moved as far as the target, how many went the way this caller said. A coin gets about half."><b>${c.moved ? `${pct0(c.right / c.moved)} <small>(${c.right} of ${c.moved})</small>` : "—"}</b><span>direction right, when the token moved that far</span></div>
+      <div title="How often the token moved as far as the target, up or down. Low means the targets are too far."><b>${n ? `${pct0((c.moved ?? 0) / n)} <small>(${c.moved ?? 0} of ${n})</small>` : "—"}</b><span>targets the token reached, either way</span></div>
       <div><b>${c.avgMoveBps == null ? "—" : pctMove(c.avgMoveBps)}</b><span>average target</span></div>
       <div><b>${bnb(c.earned ?? 0)}</b><span>earned from right calls</span></div>
       <div><b>${c.open ?? 0}</b><span>open now</span></div>
@@ -1014,7 +1013,7 @@ async function unlock(id) {
   const tooLittle = balance < price + parseEther("0.0002")
   modal(
     "Unlock this call",
-    `<div class="who">${avatar(c.caller, c.callerName)}<span class="who-text"><b>${esc(c.callerName || short(c.caller))}</b><span>${rec.right ?? 0} right · ${rec.wrong ?? 0} wrong${rec.settled ? ` · ${rightRate(rec)} right, guessing ${guessRate(rec)}` : ""}</span></span></div>
+    `<div class="who">${avatar(c.caller, c.callerName)}<span class="who-text"><b>${esc(c.callerName || short(c.caller))}</b><span>${rec.right ?? 0} right · ${rec.wrong ?? 0} wrong${rec.settled ? ` · ${rightRate(rec)} right` : ""}</span></span></div>
     <div class="bill">
       <span>${esc(c.asset)} call, ends ${when(c.expiry)}</span><span></span>
       <span class="sub">You pay</span><span class="total">${bnb(c.price)}</span>

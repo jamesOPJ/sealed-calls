@@ -219,8 +219,9 @@ function wilsonLower(right, n) {
   return (p + (z * z) / (2 * n) - z * Math.sqrt((p * (1 - p)) / n + (z * z) / (4 * n * n))) / (1 + (z * z) / n)
 }
 
-// How often a coin flip would have been right with the same target: both directions are checked against the actual
-// start and end prices. 1 = either direction won, 0.5 = one did, 0 = neither moved far enough.
+// How often a random direction would have been right with the same target, from the actual start and end prices.
+// 0.5 = the token moved past the target one way (so one direction won), 0 = it did not move that far either way.
+// (Both cannot win: the end price cannot be above and below the start by the target at once.)
 function coinFlip(c) {
   if (!c.revealed || !c.entryPrice || !c.exitPrice) return null
   const m = c.revealed.moveBps / 10000
@@ -234,7 +235,7 @@ function derive() {
   const by = new Map()
   for (const c of idx.calls.values()) {
     const key = lc(c.caller)
-    if (!by.has(key)) by.set(key, { address: c.caller, name: "", posted: 0, right: 0, wrong: 0, voided: 0, open: 0, earned: 0, moveSum: 0, moveN: 0, skill: 0, chance: 0, firstAt: c.postedAt, lastAt: c.postedAt })
+    if (!by.has(key)) by.set(key, { address: c.caller, name: "", posted: 0, right: 0, wrong: 0, voided: 0, open: 0, earned: 0, moveSum: 0, moveN: 0, skill: 0, chance: 0, moved: 0, firstAt: c.postedAt, lastAt: c.postedAt })
     const s = by.get(key)
     s.posted++
     s.firstAt = Math.min(s.firstAt, c.postedAt)
@@ -245,7 +246,7 @@ function derive() {
     if (c.status === "Open" && c.expiry > now) s.open++
     if (c.revealed) (s.moveSum += c.revealed.moveBps), s.moveN++
     const flip = FINAL.has(c.status) ? coinFlip(c) : null
-    if (flip != null) (s.chance += flip), (s.skill += (c.status === "Right" ? 1 : 0) - flip)
+    if (flip != null) (s.chance += flip), (s.moved += flip > 0 ? 1 : 0), (s.skill += (c.status === "Right" ? 1 : 0) - flip)
   }
   idx.callers = [...by.values()].map((s) => {
     const n = s.right + s.wrong
@@ -297,7 +298,7 @@ async function refresh() {
 
 // ---------------------------------------------------------------- queries
 
-const callerSummary = (addr) => idx.callers.find((c) => lc(c.address) === lc(addr)) || { address: addr, name: idx.names.get(lc(addr)) || "", posted: 0, right: 0, wrong: 0, settled: 0, lb: null, hitRate: null, rank: null, skill: 0, chance: 0 }
+const callerSummary = (addr) => idx.callers.find((c) => lc(c.address) === lc(addr)) || { address: addr, name: idx.names.get(lc(addr)) || "", posted: 0, right: 0, wrong: 0, settled: 0, lb: null, hitRate: null, rank: null, skill: 0, chance: 0, moved: 0 }
 
 function present(c, viewer) {
   const s = callerSummary(c.caller)
@@ -313,7 +314,7 @@ function present(c, viewer) {
     priceAt: t.updatedAt || null,
     coinFlip: FINAL.has(c.status) ? coinFlip(c) : null,
     callerName: s.name,
-    callerRecord: { right: s.right, wrong: s.wrong, settled: s.settled, lb: s.lb, rank: s.rank, skill: s.skill, chance: s.chance, avgMoveBps: s.avgMoveBps }
+    callerRecord: { right: s.right, wrong: s.wrong, settled: s.settled, lb: s.lb, rank: s.rank, skill: s.skill, chance: s.chance, moved: s.moved, avgMoveBps: s.avgMoveBps }
   }
   if (c.status === "Open") Object.assign(out, livePath(c))
   if (viewer) {
