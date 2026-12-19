@@ -59,7 +59,7 @@ const MUTATIONS = [
 ]
 
 const work = mkdtempSync(join(tmpdir(), "sealed-calls-mutation-"))
-for (const p of ["contracts", "test", "tasks", "hardhat.config.ts", "package.json", "tsconfig.json"]) cpSync(join(repo, p), join(work, p), { recursive: true })
+for (const p of ["contracts", "test", "hardhat.config.ts", "package.json", "tsconfig.json"]) cpSync(join(repo, p), join(work, p), { recursive: true })
 symlinkSync(join(repo, "node_modules"), join(work, "node_modules"))
 const run = () => spawnSync("npx", ["hardhat", "test", "test/SealedCalls.ts"], { cwd: work, encoding: "utf8", timeout: 900_000 })
 
