@@ -1,4 +1,4 @@
-import { createPublicClient, createWalletClient, custom, http, formatEther, parseEther, keccak256, toBytes, isAddress, parseAbi, BaseError, ContractFunctionRevertedError } from "viem"
+import { createPublicClient, createWalletClient, custom, http, formatEther, parseEther, keccak256, toBytes, isAddress, parseAbi, parseEventLogs, BaseError, ContractFunctionRevertedError } from "viem"
 import { bscTestnet as chain, bsc, sepolia as viemSepolia } from "viem/chains"
 import artifact from "../../artifacts/contracts/SealedCalls.sol/SealedCalls.json"
 import { RPC, SEPOLIA_RPC, EXPLORER, SOURCIFY, REPO, FAUCET, MIN_BOND_BNB, POST_FEE_BNB, MAINNET_RPC, MAINNET_EXPLORER, FOURMEME_HELPER3, fourMemeTokenUrl, pancakeSwapUrl } from "./config.js"
@@ -30,6 +30,7 @@ const S = {
   calls: { status: "open", token: "all", sort: "ending", q: "", items: [], total: 0 },
   callers: { min: 0, sort: "rank", q: "", items: [], total: 0 },
   profile: { address: null, status: "open", items: [], total: 0, info: null, streak: [] },
+  single: { id: null, call: null },
   form: { token: null, up: true, hours: 24 }
 }
 
@@ -197,6 +198,7 @@ async function refreshVisible() {
   if (tab === "calls") await loadCalls({ keep: true }).catch(() => {})
   if (tab === "callers") await loadCallers({ keep: true }).catch(() => {})
   if (tab === "caller") await loadProfile({ keep: true }).catch(() => {})
+  if (tab === "call") await loadSingle().catch(() => {})
 }
 
 // ---------------------------------------------------------------- modal
@@ -356,6 +358,7 @@ function callCard(c, { hideCaller = false } = {}) {
   } else {
     foot = `<p>${c.buyers} unlocked · price ${bnb(c.price)}</p>`
   }
+  foot += `<button type="button" class="share-btn" data-share="${c.id}">Share ↗</button>`
 
   const who = hideCaller
     ? ""
@@ -376,9 +379,105 @@ function wireCards(root) {
   for (const b of root.querySelectorAll("[data-unlock]")) b.onclick = () => unlock(Number(b.dataset.unlock))
   for (const b of root.querySelectorAll("[data-reveal]")) b.onclick = () => reveal(Number(b.dataset.reveal))
   for (const b of root.querySelectorAll("[data-trade]")) b.onclick = () => tradeModal(findCall(Number(b.dataset.trade)))
+  for (const b of root.querySelectorAll("[data-share]")) b.onclick = () => shareCall(findCall(Number(b.dataset.share)))
 }
 
-const findCall = (id) => [...S.calls.items, ...S.profile.items].find((c) => c.id === id)
+const findCall = (id) => [...S.calls.items, ...S.profile.items, ...(S.single.call ? [S.single.call] : [])].find((c) => c.id === id)
+
+// ---------------------------------------------------------------- sharing
+
+const shareUrl = (c) => `${location.origin}/c/${c.id}`
+
+const utc = (t) => new Date(t * 1000).toLocaleString("en-US", { timeZone: "UTC", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }) + " UTC"
+
+// What a shared link says. An open call never gives away its direction or target, even when its caller shares it.
+// Times are in UTC: the people reading it may be anywhere.
+function shareText(c) {
+  const name = c.callerName || short(c.caller)
+  const mine = same(c.caller, S.account)
+  if (c.status === "Open" && c.expiry > now()) {
+    return mine
+      ? `My sealed call on ${c.asset}: direction and target stay encrypted until it ends, ${utc(c.expiry)}. Unlock it for ${bnb(c.price)}; full refund if I'm wrong.`
+      : `${name}'s sealed call on ${c.asset}, ends ${utc(c.expiry)}. Unlock it for ${bnb(c.price)}; full refund if it misses.`
+  }
+  if (c.status === "Void") return `${name}'s call on ${c.asset} was void: no price in time, everyone refunded.`
+  if (c.revealed && (c.status === "Right" || c.status === "Wrong")) {
+    const move = c.entryPrice && c.exitPrice ? ((c.exitPrice - c.entryPrice) / c.entryPrice) * 100 : null
+    return `${name} called ${c.asset} ${c.revealed.up ? "up" : "down"} at least ${pctMove(c.revealed.moveBps)}${move == null ? "" : `; it moved ${move >= 0 ? "+" : ""}${move.toFixed(1)}%`}. ${c.status === "Right" ? "Right" : "Wrong, buyers refunded"}, judged on-chain on the encrypted call.`
+  }
+  return `${name}'s call on ${c.asset} has ended; the result is being published.`
+}
+
+async function shareCall(c) {
+  if (!c) return
+  const url = shareUrl(c)
+  const text = shareText(c)
+  // Phones: the system share sheet (Telegram, LINE, X, ...). Elsewhere, or if it is unavailable: links and copy.
+  if (navigator.share && matchMedia("(pointer: coarse)").matches) {
+    try {
+      return await navigator.share({ title: "Sealed Calls", text, url })
+    } catch (e) {
+      if (e?.name === "AbortError") return
+    }
+  }
+  const u = encodeURIComponent(url)
+  const t = encodeURIComponent(text)
+  modal("Share this call", `<div class="share-box">
+    <div class="share-link"><input id="shareUrl" value="${esc(url)}" readonly aria-label="Link to this call"><button class="primary" id="shareCopy">Copy link</button></div>
+    <div class="share-to">
+      <a class="ghost" href="https://x.com/intent/post?text=${t}&url=${u}" target="_blank" rel="noopener">Post on X</a>
+      <a class="ghost" href="https://t.me/share/url?url=${u}&text=${t}" target="_blank" rel="noopener">Telegram</a>
+      <a class="ghost" href="https://social-plugins.line.me/lineit/share?url=${u}" target="_blank" rel="noopener">LINE</a>
+    </div>
+    <p class="msg">${esc(text)}</p>
+    <p class="msg">${c.status === "Open" ? "The preview below is what people see: the token, the caller's record, the price and the end time. The direction and target stay sealed." : "The preview below is what people see: the published call and the result."}</p>
+    <p class="msg" id="shareImgNote">Loading the preview…</p>
+    <img class="share-img" id="shareImg" src="/og/${c.id}.png?v=${encodeURIComponent(c.status)}" alt="Link preview: ${esc(c.asset)}, ${c.status === "Open" ? "direction and target sealed" : esc(c.status)}">
+  </div>`)
+  // Right after posting, the server may need a few seconds to see the call.
+  let retries = 0
+  $("shareImg").onload = () => $("shareImgNote") && ($("shareImgNote").hidden = true)
+  $("shareImg").onerror = () => retries++ < 5 && setTimeout(() => $("shareImg") && ($("shareImg").src = `/og/${c.id}.png?v=${encodeURIComponent(c.status)}&r=${retries}`), 3000)
+  $("shareCopy").onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(url)
+    } catch {
+      $("shareUrl").select()
+      document.execCommand("copy")
+    }
+    $("shareCopy").textContent = "Copied"
+  }
+}
+
+async function loadSingle() {
+  const v = S.single
+  for (let tries = 0; ; tries++) {
+    try {
+      v.call = (await api(`/api/call/${v.id}`, { viewer: viewer() })).call
+      break
+    } catch (e) {
+      // A call posted seconds ago may not be indexed yet.
+      if (tries >= 5 || !/No call/.test(e.message)) throw e
+      $("callView").innerHTML = `<p class="empty">Looking for call #${v.id}…</p>`
+      await new Promise((r) => setTimeout(r, 4000))
+    }
+  }
+  renderSingle()
+}
+
+function renderSingle() {
+  const c = S.single.call
+  if (!c) return
+  const name = c.callerName || short(c.caller)
+  $("callView").innerHTML = `<div class="grid-one">${callCard(c)}</div>
+    <div class="side">
+      <button class="primary" id="singleShare">Share this call</button>
+      <a class="ghost" href="#caller/${c.caller}">All calls by ${esc(name)}</a>
+      <a class="ghost" href="#calls">More open calls</a>
+    </div>`
+  $("singleShare").onclick = () => shareCall(c)
+  wireCards($("callView"))
+}
 
 // ---------------------------------------------------------------- render: calls
 
@@ -868,6 +967,7 @@ function rerenderCurrent() {
   const tab = currentTab()
   if (tab === "calls") renderCalls()
   if (tab === "caller") renderProfile()
+  if (tab === "call") renderSingle()
 }
 
 async function reveal(id) {
@@ -959,13 +1059,16 @@ async function post() {
     job.step(3)
     const hash = await write({ functionName: "post", args: [t.token, expiry, price, h(encryptedValues[0]), h(encryptedValues[1]), inputProof], value: total })
     job.step(4)
-    await waitTx(hash)
-    job.done(`<p class="msg good">Posted. It is live now; the start price is the next relayed price.</p><button class="primary" id="seeMine">See my call</button>`)
+    const receipt = await waitTx(hash)
+    const id = Number(parseEventLogs({ abi, logs: receipt.logs, eventName: "Posted" })[0].args.id)
+    const posted = { id, caller: S.account, callerName: S.myName, asset: t.symbol, status: "Open", expiry: Number(expiry), price: priceNum }
+    job.done(`<p class="msg good">Posted. It is live now; the start price is the next relayed price.</p>
+      <p class="msg">Share the link so people can unlock it. It shows the token, your record, the price and the end time; your direction and target stay sealed.</p>
+      <div class="row"><button class="primary" id="shareMine">Share my call</button><button class="ghost" id="seeMine">See my call</button></div>`)
+    $("shareMine").onclick = () => shareCall(posted)
     $("seeMine").onclick = () => {
       $("modal").hidden = true
-      S.calls.status = "mine"
-      S.calls.sort = SORTS.mine[0][0]
-      go("#calls")
+      go(`#call/${id}`)
     }
     await refreshWallet()
     setTimeout(refreshVisible, 16000)
@@ -979,6 +1082,7 @@ async function post() {
 function currentTab() {
   const h = location.hash.replace("#", "")
   if (h.startsWith("caller/")) return "caller"
+  if (/^call\/\d+$/.test(h)) return "call"
   return ["calls", "callers", "post", "how"].includes(h) ? h : "calls"
 }
 
@@ -990,11 +1094,16 @@ function go(hash) {
 async function route() {
   const tab = currentTab()
   for (const v of document.querySelectorAll(".view")) v.hidden = v.id !== `view-${tab}`
-  for (const a of document.querySelectorAll("[data-tab]")) a.classList.toggle("on", a.dataset.tab === tab || (tab === "caller" && a.dataset.tab === "callers"))
+  for (const a of document.querySelectorAll("[data-tab]")) a.classList.toggle("on", a.dataset.tab === tab || (tab === "caller" && a.dataset.tab === "callers") || (tab === "call" && a.dataset.tab === "calls"))
   window.scrollTo({ top: 0 })
   try {
     if (tab === "calls") await loadCalls()
     if (tab === "callers") await loadCallers()
+    if (tab === "call") {
+      const id = Number(location.hash.slice("#call/".length))
+      if (S.single.id !== id) Object.assign(S.single, { id, call: null })
+      await loadSingle()
+    }
     if (tab === "caller") {
       const addr = location.hash.slice("#caller/".length)
       if (!same(S.profile.address, addr)) Object.assign(S.profile, { address: addr, status: "open", items: [], total: 0, info: null, streak: [] })
@@ -1005,11 +1114,14 @@ async function route() {
       }
     }
   } catch (e) {
-    const target = { calls: "callsGrid", callers: "callersList", caller: "profileGrid" }[tab]
+    const target = { calls: "callsGrid", callers: "callersList", caller: "profileGrid", call: "callView" }[tab]
     if (target) $(target).innerHTML = `<p class="empty err">${esc(e.message)}</p>`
   }
 }
 
+// A shared link (/c/12) opens that call in the app.
+const sharedPath = location.pathname.match(/^\/c\/(\d+)\/?$/)
+if (sharedPath) history.replaceState(null, "", `/#call/${sharedPath[1]}`)
 $("walletBtn").onclick = () => (S.account ? accountModal() : connect())
 renderWallet()
 window.addEventListener("hashchange", route)

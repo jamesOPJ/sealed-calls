@@ -33,6 +33,8 @@ Sealed Calls keeps what makes calls work (the caller sells information and keeps
 
 A keeper (`scripts/keeper.mjs`) settles, finalizes and refunds; it only calls public functions, so anyone can run one.
 
+**Sharing.** Every call has its own link (`/c/<id>`), offered right after posting and on every card. The link preview in Telegram, X or LINE shows the token, the caller's record, the price and the end time, with the direction and target marked sealed; after settlement it shows the published call and the result.
+
 ## Where prices come from (the one trusted part)
 
 Four.meme runs on BNB Chain mainnet. Zama's protocol on BNB Chain runs on testnet only for now, so the contract cannot read mainnet directly. A price relay (`scripts/relay.mjs`) copies a token's mainnet price into one `PriceBook` contract on testnet, keyed by the token's mainnet address:
@@ -138,6 +140,7 @@ The page needs a browser wallet with a little test BNB to post or unlock ([fauce
 | `scripts/keeper.mjs` | Settles, finalizes, refunds |
 | `scripts/mutation-check.mjs` | Removes each guard in turn and checks a test fails |
 | `ignition/` | Deployment module and the BNB Chain testnet deployment record |
+| `web/og.mjs` | Link previews for shared calls (`/c/<id>`): page meta and a 1200x630 image; an open call's preview shows only what is public |
 | `web/` | Demo site (Vite, viem, `@fhevm/sdk`) and its browser test. The server keeps an in-memory index and serves paged, sorted queries; `DEMO_FAKE=600` fills it with synthetic calls to check paging and ranking |
 
 Built for the BNB Privacy Hackathon (Zama and Four.meme tracks), on Zama's [fhevm-hardhat-template](https://github.com/zama-ai/fhevm-hardhat-template) (its README: [docs/TEMPLATE_README.md](docs/TEMPLATE_README.md)).

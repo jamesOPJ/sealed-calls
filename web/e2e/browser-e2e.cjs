@@ -155,6 +155,14 @@ const waitModal = (page, re, ms = 300000) =>
         await page.screenshot({ path: `${OUT}/post-form-${stamp}.png`, fullPage: true })
         await page.click("#postBtn")
         await Promise.race([waitModal(page, /Posted\./), page.waitForSelector("#psMsg.bad", { timeout: 300000 })])
+        if (await page.$("#shareMine")) {
+          // The share window right after posting: a link to the new call and the share buttons.
+          await page.click("#shareMine")
+          await page.waitForSelector("#shareUrl", { timeout: 10000 })
+          console.log("share link:", await page.$eval("#shareUrl", (i) => i.value))
+          await page.waitForFunction(() => document.getElementById("shareImg")?.complete && document.getElementById("shareImg").naturalWidth > 0, { timeout: 30000 }).catch(() => console.log("preview image did not load"))
+          await page.screenshot({ path: `${OUT}/post-share-${stamp}.png` })
+        }
       } else if (mode === "unlock") {
         const [id] = rest
         await page.evaluate(() => document.querySelector('[data-status="all"]').click())

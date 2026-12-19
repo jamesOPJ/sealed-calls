@@ -140,6 +140,17 @@ main { max-width: 1120px; margin: 0 auto; padding: 22px 18px 40px; }
 .call-foot { display: flex; flex-direction: column; gap: 6px; margin-top: auto; }
 .call-foot p { margin: 0; color: var(--fg-dimmer); font-size: 13.5px; }
 .call-foot .row { display: flex; gap: 8px; flex-wrap: wrap; }
+.share-btn { align-self: flex-end; background: transparent; border: 0; color: var(--fg-dim); font-weight: 600; font-size: 13.5px; padding: 6px 2px; cursor: pointer; }
+.share-btn:hover, .share-btn:focus-visible { color: var(--fg); text-decoration: underline; }
+.single { display: grid; grid-template-columns: minmax(300px, 420px) 1fr; gap: 18px; align-items: start; }
+.single .side { display: flex; flex-direction: column; gap: 12px; }
+.share-img { width: 100%; height: auto; aspect-ratio: 1200 / 630; border-radius: 12px; border: 1px solid var(--line); display: block; margin-top: 12px; }
+.share-box { display: flex; flex-direction: column; gap: 10px; }
+.share-link { display: flex; gap: 8px; }
+.share-link input { flex: 1; min-width: 0; background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; font: inherit; font-size: 14px; }
+.share-to { display: flex; gap: 8px; flex-wrap: wrap; }
+.share-to a { text-decoration: none; }
+@media (max-width: 760px) { .single { grid-template-columns: 1fr; } }
 
 .primary { background: var(--accent); color: var(--accent-ink); border: 0; border-radius: 10px; padding: 11px 16px; font-weight: 700; }
 .primary:hover:not(:disabled) { filter: brightness(1.06); }

@@ -11,8 +11,10 @@ import { createPublicClient, http, parseAbi, parseAbiItem, isAddress } from "vie
 import { bsc, bscTestnet } from "viem/chains"
 import { RPC, MAINNET_RPC, STATUS } from "./src/config.js"
 import { priceReader, isFourMeme } from "../scripts/fourmeme-price.mjs"
+import { callMeta, callImage, siteImage, html } from "./og.mjs"
 
 const PORT = Number(process.env.PORT || 5058)
+const PUBLIC_URL = (process.env.PUBLIC_URL || "https://sealed-calls.kubrai.xyz").replace(/\/$/, "") // for link previews
 const MARKET = process.env.MARKET_ADDRESS
 const PRICEBOOK = process.env.PRICEBOOK_ADDRESS
 const START_BLOCK = BigInt(process.env.START_BLOCK || 0)
@@ -380,6 +382,54 @@ function tokenList(p) {
   return list.sort((a, b) => (b.openCalls || 0) - (a.openCalls || 0) || a.symbol.localeCompare(b.symbol)).slice(0, 50)
 }
 
+// ---------------------------------------------------------------- link previews
+
+// The page served for a shared link, with the meta that Telegram, X and LINE read. The app itself then opens the call.
+function pageWithMeta(meta) {
+  let page = readFileSync(join(DIST, "index.html"), "utf8")
+  const tags = [
+    ["property", "og:type", "website"],
+    ["property", "og:site_name", "Sealed Calls"],
+    ["property", "og:title", meta.title],
+    ["property", "og:description", meta.description],
+    ["property", "og:url", meta.url],
+    ["property", "og:image", meta.image],
+    ["property", "og:image:width", "1200"],
+    ["property", "og:image:height", "630"],
+    ["name", "twitter:card", "summary_large_image"],
+    ["name", "twitter:title", meta.title],
+    ["name", "twitter:description", meta.description],
+    ["name", "twitter:image", meta.image]
+  ].map(([k, n, v]) => `<meta ${k}="${n}" content="${html(v)}">`)
+  if (meta.title !== SITE_META.title) page = page.replace(/<title>[^<]*<\/title>/, `<title>${html(meta.title)} · Sealed Calls</title>`)
+  page = page.replace(/<meta name="description" content="[^"]*">/, `<meta name="description" content="${html(meta.description)}">`)
+  return page.replace("</head>", `${tags.join("\n")}\n</head>`)
+}
+const SITE_META = {
+  title: "Sealed Calls · Four.meme calls you pay for only when they are right",
+  description: "Encrypted memecoin calls for Four.meme tokens on BNB Chain, with Zama FHE. Unlock a call for a small BNB price; if it is not at its target when it ends, you get your BNB back automatically.",
+  url: PUBLIC_URL + "/",
+  image: PUBLIC_URL + "/og/site.png"
+}
+
+// A call shared seconds after posting may be newer than the index: read the chain once more before answering, so the
+// first link preview (which Telegram and X keep) is the call's and not the site's.
+async function callNow(id) {
+  if (!idx.calls.has(id) && !process.env.DEMO_FAKE) await refresh()
+  return idx.calls.get(id)
+}
+
+// Preview images, cached by what they show. A changed status gives a new image URL, so shared links update.
+const imageCache = new Map()
+const previewKey = (c) => [c.id, c.status, c.revealed ? 1 : 0, c.callerName, c.callerRecord?.right, c.callerRecord?.wrong, c.expiry > Date.now() / 1000 ? 1 : 0].join(":")
+async function previewImage(key, make) {
+  if (!imageCache.has(key)) {
+    imageCache.set(key, make().catch((e) => (imageCache.delete(key), Promise.reject(e))))
+    if (imageCache.size > 300) imageCache.delete(imageCache.keys().next().value)
+  }
+  return imageCache.get(key)
+}
+
 // ---------------------------------------------------------------- http
 
 const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".wasm": "application/wasm", ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon", ".woff2": "font/woff2" }
@@ -414,6 +464,12 @@ createServer(async (req, res) => {
     if (url.pathname === "/api/tokens") return sendJson(req, res, 200, { ...base, items: tokenList(url.searchParams) })
     let m = url.pathname.match(/^\/api\/caller\/(0x[0-9a-fA-F]{40})$/)
     if (m) return sendJson(req, res, 200, { ...base, caller: callerSummary(m[1]) })
+    m = url.pathname.match(/^\/api\/call\/(\d{1,9})$/)
+    if (m) {
+      const c = await callNow(Number(m[1]))
+      const viewer = isAddress(url.searchParams.get("viewer") || "") ? lc(url.searchParams.get("viewer")) : null
+      return c ? sendJson(req, res, 200, { ...base, call: present(c, viewer) }) : sendJson(req, res, 404, { ...base, error: "No call with this number yet." })
+    }
     m = url.pathname.match(/^\/api\/token\/(0x[0-9a-fA-F]{40})$/)
     if (m) {
       // Any address: says whether the relay will price it (a Four.meme token on mainnet) and its live price.
@@ -422,6 +478,30 @@ createServer(async (req, res) => {
       return sendJson(req, res, 200, { ...base, token: m[1], fourMeme, price, openCalls: idx.tokens.get(lc(m[1]))?.openCalls || 0 })
     }
     return sendJson(req, res, 404, { error: "unknown endpoint" })
+  }
+  const share = url.pathname.match(/^\/c\/(\d{1,9})\/?$/)
+  const og = url.pathname.match(/^\/og\/(\d{1,9}|site)\.png$/)
+  if (share || og || url.pathname === "/" || url.pathname === "/index.html") {
+    if (!idx.updatedAt && !process.env.DEMO_FAKE) await refresh()
+    const c = share || og ? await callNow(Number((share || og)[1])) : null
+    if (og) {
+      if (og[1] !== "site" && !c) {
+        res.writeHead(404, HEADERS)
+        return res.end("not found")
+      }
+      try {
+        const png = await (c ? previewImage(previewKey(present(c)), () => callImage(present(c))) : previewImage("site", siteImage))
+        res.writeHead(200, { ...HEADERS, "Content-Type": "image/png", "Cache-Control": "public, max-age=300", "Cross-Origin-Resource-Policy": "cross-origin" })
+        return res.end(png)
+      } catch (e) {
+        console.error("preview image error", String(e.message).slice(0, 200))
+        res.writeHead(500, HEADERS)
+        return res.end("preview failed")
+      }
+    }
+    const meta = c ? { ...callMeta(present(c)), url: `${PUBLIC_URL}/c/${c.id}`, image: `${PUBLIC_URL}/og/${c.id}.png?v=${encodeURIComponent(previewKey(present(c)).split(":").slice(1).join("-"))}` } : SITE_META
+    res.writeHead(200, { ...HEADERS, "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" })
+    return res.end(pageWithMeta(meta))
   }
   let path = normalize(decodeURIComponent(url.pathname)).replace(/^(\.\.[/\\])+/, "")
   if (path === "/" || path === "") path = "/index.html"
