@@ -63,9 +63,10 @@ void describe('SealedCalls', async function () {
     return (1n << 64n) | (await ctx.feed.read.latestAggregatorRound());
   }
 
-  // Pushes an entry round 5 minutes after posting and an exit round 5 minutes after expiry, then settles.
+  // Pushes an entry round 5 minutes after posting and an exit round 5 minutes after expiry, then settles once the
+  // touch grace period (1 hour after expiry) is over.
   async function settleWith(ctx: Ctx, call: PostedCall, entry: number, exit: number) {
-    await networkHelpers.time.increaseTo(call.expiry + 300n);
+    await networkHelpers.time.increaseTo(call.expiry + HOUR + 60n);
     const entryRound = await pushAndId(ctx, entry, call.postedAt + 300n);
     const exitRound = await pushAndId(ctx, exit, call.expiry + 300n);
     await ctx.market.write.settle([call.id, entryRound, exitRound]);
@@ -174,7 +175,7 @@ void describe('SealedCalls', async function () {
   void it('rejects a settlement round that is not the first one after expiry', async function () {
     const ctx = await setup();
     const call = await post(ctx, true, 200);
-    await networkHelpers.time.increaseTo(call.expiry + 900n);
+    await networkHelpers.time.increaseTo(call.expiry + HOUR + 60n);
     const entryRound = await pushAndId(ctx, 600, call.postedAt + 300n);
     const firstExit = await pushAndId(ctx, 650, call.expiry + 300n);
     const laterExit = await pushAndId(ctx, 700, call.expiry + 600n);
@@ -259,6 +260,97 @@ void describe('SealedCalls', async function () {
     assert.equal(await balance(hostileBuyer.address), BNB(0.01));
     assert.equal(await ctx.market.read.owed([hostileBuyer.address]), 0n);
     await assert.rejects(hostileBuyer.write.withdraw());
+  });
+
+  // ---------------------------------------------------------------- touch counts
+
+  // Entry round 5 minutes after posting, then rounds at the given minutes after posting; touches each in order.
+  async function runWindow(ctx: Ctx, call: PostedCall, entry: number, path: Array<[number, number]>) {
+    const entryRound = await pushAndId(ctx, entry, call.postedAt + 300n);
+    const rounds: bigint[] = [];
+    for (const [minute, price] of path) rounds.push(await pushAndId(ctx, price, call.postedAt + BigInt(minute) * 60n));
+    return { entryRound, rounds };
+  }
+
+  void it('touch counts: an up call that reached the target before expiry is right even if the price fell back', async function () {
+    const ctx = await setup();
+    const call = await post(ctx, true, 200);
+    await networkHelpers.time.increaseTo(call.postedAt + 40n * 60n);
+    const { entryRound, rounds } = await runWindow(ctx, call, 600, [[20, 606], [30, 613]]); // +1%, then +2.17%
+    await ctx.market.write.touch([call.id, entryRound, rounds[0]]);
+    await ctx.market.write.touch([call.id, entryRound, rounds[1]]);
+    const c = await ctx.market.read.getCall([call.id]);
+    assert.equal(c.touches, 2);
+    assert.equal(c.high, PRICE(613));
+    assert.equal(c.low, PRICE(600));
+    await networkHelpers.time.increaseTo(call.expiry + HOUR + 60n);
+    const exitRound = await pushAndId(ctx, 601, call.expiry + 300n); // back to +0.17% at expiry
+    await ctx.market.write.settle([call.id, entryRound, exitRound]);
+    assert.equal(await finalize(ctx, call.id), true);
+  });
+
+  void it('touch counts: a down call is right when a new low reached the target', async function () {
+    const ctx = await setup();
+    const call = await post(ctx, false, 150);
+    await networkHelpers.time.increaseTo(call.postedAt + 40n * 60n);
+    const { entryRound, rounds } = await runWindow(ctx, call, 600, [[20, 610], [30, 590]]); // high, then -1.67%
+    await ctx.market.write.touch([call.id, entryRound, rounds[0]]);
+    await ctx.market.write.touch([call.id, entryRound, rounds[1]]);
+    await networkHelpers.time.increaseTo(call.expiry + HOUR + 60n);
+    const exitRound = await pushAndId(ctx, 605, call.expiry + 300n);
+    await ctx.market.write.settle([call.id, entryRound, exitRound]);
+    assert.equal(await finalize(ctx, call.id), true);
+  });
+
+  void it('touch counts: touches that never reach the target leave the call wrong', async function () {
+    const ctx = await setup();
+    const call = await post(ctx, true, 200);
+    await networkHelpers.time.increaseTo(call.postedAt + 40n * 60n);
+    const { entryRound, rounds } = await runWindow(ctx, call, 600, [[20, 611], [30, 590]]); // +1.83% high, a low
+    await ctx.market.write.touch([call.id, entryRound, rounds[0]]);
+    await ctx.market.write.touch([call.id, entryRound, rounds[1]]);
+    await networkHelpers.time.increaseTo(call.expiry + HOUR + 60n);
+    const exitRound = await pushAndId(ctx, 608, call.expiry + 300n);
+    await ctx.market.write.settle([call.id, entryRound, exitRound]);
+    assert.equal(await finalize(ctx, call.id), false);
+  });
+
+  void it('touch accepts only new highs or lows inside the window, and settlement waits for the grace period', async function () {
+    const ctx = await setup();
+    const call = await post(ctx, true, 200);
+    await networkHelpers.time.increaseTo(call.postedAt + 40n * 60n);
+    const { entryRound, rounds } = await runWindow(ctx, call, 600, [[20, 610], [25, 605], [30, 610]]);
+    const beforeEntry = entryRound - 1n; // the setup round, before posting
+    await assert.rejects(ctx.market.write.touch([call.id, entryRound, beforeEntry]));
+    await assert.rejects(ctx.market.write.touch([call.id, entryRound, entryRound])); // the entry itself is not after entry
+    await ctx.market.write.touch([call.id, entryRound, rounds[0]]);
+    await assert.rejects(ctx.market.write.touch([call.id, entryRound, rounds[1]])); // between low and high
+    await assert.rejects(ctx.market.write.touch([call.id, entryRound, rounds[2]])); // equal to the high
+    await assert.rejects(ctx.market.write.touch([call.id, entryRound, rounds[0]])); // twice
+
+    await networkHelpers.time.increaseTo(call.expiry + 600n);
+    const afterExpiry = await pushAndId(ctx, 700, call.expiry + 300n);
+    await assert.rejects(ctx.market.write.touch([call.id, entryRound, afterExpiry])); // outside the window
+    await assert.rejects(ctx.market.write.settle([call.id, entryRound, afterExpiry])); // too early: grace period
+    const lateHigh = await pushAndId(ctx, 650, call.expiry - 60n); // a round from the window submitted late
+    await ctx.market.write.touch([call.id, entryRound, lateHigh]);
+
+    await networkHelpers.time.increaseTo(call.expiry + HOUR + 60n);
+    await assert.rejects(ctx.market.write.touch([call.id, entryRound, lateHigh])); // touching is closed
+    await ctx.market.write.settle([call.id, entryRound, afterExpiry]);
+    assert.equal((await ctx.market.read.getCall([call.id])).status, Status.Settling);
+  });
+
+  void it('touch fixes the entry round once and refuses a wrong entry round', async function () {
+    const ctx = await setup();
+    const call = await post(ctx, true, 200);
+    await networkHelpers.time.increaseTo(call.postedAt + 40n * 60n);
+    const { entryRound, rounds } = await runWindow(ctx, call, 600, [[20, 606], [30, 612]]);
+    await assert.rejects(ctx.market.write.touch([call.id, rounds[0], rounds[1]])); // not the first round after posting
+    await ctx.market.write.touch([call.id, entryRound, rounds[0]]);
+    const c = await ctx.market.read.getCall([call.id]);
+    assert.equal(c.entryPrice, PRICE(600));
+    assert.ok(c.entryAt > call.postedAt);
   });
 
   void it('names: set, unique ignoring case, renaming frees the old one, bad names refused', async function () {
