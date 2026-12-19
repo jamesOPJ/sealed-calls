@@ -11,6 +11,8 @@ Live demo (BSC testnet): https://sealed-calls.kubrai.xyz
 | SealedCalls | [`0x9E81A4f199f8504e00BEc613cdeCdA1bE9692D9E`](https://testnet.bscscan.com/address/0x9E81A4f199f8504e00BEc613cdeCdA1bE9692D9E) |
 | TestUSDC (faucet: 100 a day) | [`0x4c1FA559a7C5855Dbc07c0e2f955d0Ec69902a01`](https://testnet.bscscan.com/address/0x4c1FA559a7C5855Dbc07c0e2f955d0Ec69902a01) |
 
+Source code of both contracts is verified on [Sourcify](https://sourcify.dev/server/repo-ui/97/0x9E81A4f199f8504e00BEc613cdeCdA1bE9692D9E), so anyone can check that the deployed bytecode is this code.
+
 ## The problem
 
 Paid trading calls are sold in Telegram and Discord groups. The track records are screenshots, losing calls get deleted, and buyers pay up front whether the call works or not. The obvious fix, posting every call publicly so the record can be checked, destroys the product: a call everyone can read is worth nothing to the people who paid for it.
