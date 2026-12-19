@@ -48,9 +48,14 @@ export const handleOf = (v) => (typeof v === "string" ? v : v.bytes32Hex ?? v.ha
 export const t0 = Date.now()
 export const t = () => `[${((Date.now() - t0) / 1000).toFixed(1)}s]`
 
+// BSC testnet RPCs sometimes report a fee of 0; a 0-fee transaction is never mined and blocks every later one from
+// the same wallet. Always pay at least MIN_FEE.
+const MIN_FEE = 100_000_000n // 0.1 gwei
 export async function send(wallet, args) {
-  const hash = await wallet.writeContract(args)
-  const r = await publicClient.waitForTransactionReceipt({ hash })
+  const reported = await publicClient.getGasPrice().catch(() => 0n)
+  const fee = reported > MIN_FEE ? reported : MIN_FEE
+  const hash = await wallet.writeContract({ maxFeePerGas: fee * 2n, maxPriorityFeePerGas: fee, ...args })
+  const r = await publicClient.waitForTransactionReceipt({ hash, timeout: 300_000 })
   if (r.status !== "success") throw new Error(`tx reverted ${hash}`)
   return { hash, gasUsed: r.gasUsed }
 }
