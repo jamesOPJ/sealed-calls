@@ -39,8 +39,9 @@ jobs:
         with:
           node-version: ${{ matrix.node-version }}
       - run: npm ci
-      - run: npm run lint
+      # Lint after compiling: the typed lint rules need the contract types that compiling generates.
       - run: npm run compile
+      - run: npm run lint
       - run: npm run build:ts
       - run: npm test
       - run: npm run test:coverage
