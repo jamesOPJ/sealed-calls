@@ -8,6 +8,7 @@ import {
   keccak256,
   toBytes,
   isAddress,
+  getAddress,
   parseAbi,
   parseEventLogs,
   BaseError,
@@ -576,6 +577,21 @@ function renderSingle() {
   const c = S.single.call;
   if (!c) return;
   const name = c.callerName || short(c.caller);
+  // The page refreshes every 15 s. Refresh only the card, and the receipts only when the call's state changed, so an
+  // address someone is typing into the check panel (and its answer) is not wiped.
+  const view = $('callView');
+  const state = `${c.id}:${c.status}:${c.buyers}:${c.revealed ? 1 : 0}`;
+  if (view.dataset.id === String(c.id) && $('proof')) {
+    view.querySelector('.grid-one').innerHTML = callCard(c);
+    wireCards(view.querySelector('.grid-one'));
+    if (view.dataset.state !== state) {
+      view.dataset.state = state;
+      loadProof(c);
+    }
+    return;
+  }
+  view.dataset.id = String(c.id);
+  view.dataset.state = state;
   $('callView').innerHTML = `<div class="grid-one">${callCard(c)}</div>
     <div class="side">
       <button class="primary" id="singleShare">Share this call</button>
@@ -655,6 +671,7 @@ async function loadProof(c) {
     const ok = c.revealed.up ? c.exitPrice >= target : c.exitPrice <= target;
     verdict = `<p class="verdict">Called ${c.revealed.up ? 'up' : 'down'} at least ${pctMove(c.revealed.moveBps)} from ${priceText(c.entryPrice, c.quoteSymbol)}: target ${c.revealed.up ? '≥' : '≤'} ${priceText(target, c.quoteSymbol)}. End ${priceText(c.exitPrice, c.quoteSymbol)} → ${ok ? 'right' : 'wrong'}.</p>`;
   }
+  const typed = $('aclAddr')?.value; // keep an address being checked across a refresh
   $('proof').innerHTML = `<h3>Check it yourself</h3>
     <h4>Who can read this call</h4>
     ${status}
@@ -669,16 +686,19 @@ async function loadProof(c) {
     <ol class="proof-list">${timeline}</ol>
     ${verdict}
     <p class="msg">Ciphertexts: direction <code>${short(d.handles.up)}</code>, move <code>${short(d.handles.moveBps)}</code>. Access list: ${addrLink(d.acl)}.</p>`;
+  if (typed) $('aclAddr').value = typed;
   $('aclCheck').onclick = async () => {
     const who = $('aclAddr').value.trim();
     const out = $('aclOut');
-    if (!isAddress(who)) return (out.textContent = 'Enter an address (0x…).');
+    if (!isAddress(who, { strict: false }))
+      return (out.textContent = 'Enter an address (0x followed by 40 hex characters).');
+    const addr = getAddress(who.toLowerCase());
     out.textContent = 'Reading the access list on BNB Chain testnet…';
     try {
       const [up, move, pub] = await publicClient.multicall({
         contracts: [
-          { address: d.acl, abi: aclAbi, functionName: 'isAllowed', args: [d.handles.up, who] },
-          { address: d.acl, abi: aclAbi, functionName: 'isAllowed', args: [d.handles.moveBps, who] },
+          { address: d.acl, abi: aclAbi, functionName: 'isAllowed', args: [d.handles.up, addr] },
+          { address: d.acl, abi: aclAbi, functionName: 'isAllowed', args: [d.handles.moveBps, addr] },
           { address: d.acl, abi: aclAbi, functionName: 'isAllowedForDecryption', args: [d.handles.up] },
         ],
         allowFailure: false,
@@ -686,8 +706,8 @@ async function loadProof(c) {
       out.innerHTML = pub
         ? `Public: anyone can decrypt it now.`
         : up && move
-          ? `<b>Allowed.</b> ${short(who)} is on the access list for both ciphertexts and can decrypt the call with a signed permit.`
-          : `<b>Not allowed.</b> ${short(who)} is not on the access list${up || move ? ' for both ciphertexts' : ''}, and the call is not public: Zama's key holders will not decrypt it for this address.`;
+          ? `<b>Allowed.</b> ${short(addr)} is on the access list for both ciphertexts and can decrypt the call with a signed permit.`
+          : `<b>Not allowed.</b> ${short(addr)} is not on the access list${up || move ? ' for both ciphertexts' : ''}, and the call is not public: Zama's key holders will not decrypt it for this address.`;
     } catch (e) {
       out.textContent = errText(e);
     }
@@ -864,10 +884,10 @@ async function searchTokens() {
     )
     .join('');
   let pasted = null;
-  if (isAddress(q) && !list.some((t) => same(t.token, q))) {
+  if (isAddress(q, { strict: false }) && !list.some((t) => same(t.token, q))) {
     box.innerHTML = `<div class="msg">Checking this address on Four.meme…</div>`;
     try {
-      const d = await api(`/api/token/${q}`);
+      const d = await api(`/api/token/${q.toLowerCase()}`); // any letter case: checksums are not checked here
       if ($('fTokenSearch').value.trim() !== q) return;
       if (!d.fourMeme && d.notToken === 'wallet')
         html = `<div class="msg bad">This is a wallet address, not a token. On four.meme, open the token's page and copy its contract address (CA), or the address after <code>four.meme/token/</code> in the page's link.</div>`;
@@ -875,7 +895,7 @@ async function searchTokens() {
         html = `<div class="msg bad">This contract is not a Four.meme token on BNB Chain mainnet (classic or OpenFour), so the price relay will not price it.</div>`;
       else {
         pasted = {
-          token: q,
+          token: getAddress(q.toLowerCase()),
           symbol: d.fourMeme.symbol,
           name: d.fourMeme.name,
           quoteSymbol: d.fourMeme.quoteSymbol,

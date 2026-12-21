@@ -598,8 +598,9 @@ createServer(async (req, res) => {
     m = url.pathname.match(/^\/api\/token\/(0x[0-9a-fA-F]{40})$/)
     if (m) {
       // Any address: says whether the relay will price it (a Four.meme token on mainnet) and its live price.
-      const found = process.env.DEMO_FAKE ? { value: null, notToken: null } : await mainnetToken(m[1])
-      const price = found.value ? await livePrice(m[1]) : null
+      const token = m[1].toLowerCase() // any letter case; viem rejects a mixed-case address with a wrong checksum
+      const found = process.env.DEMO_FAKE ? { value: null, notToken: null } : await mainnetToken(token)
+      const price = found.value ? await livePrice(token) : null
       return sendJson(req, res, 200, { ...base, token: m[1], fourMeme: found.value, notToken: found.notToken, price, openCalls: idx.tokens.get(lc(m[1]))?.openCalls || 0 })
     }
     return sendJson(req, res, 404, { error: "unknown endpoint" })
