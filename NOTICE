@@ -1,0 +1,6 @@
+Sealed Calls
+Copyright (c) 2026 jamesOPJ. Licensed under the MIT License (see LICENSE).
+
+The project scaffolding (Hardhat configuration, lint and CI setup) comes from Zama's fhevm-hardhat-template
+(https://github.com/zama-ai/fhevm-hardhat-template), licensed under BSD-3-Clause-Clear; its license text is in
+docs/TEMPLATE_LICENSE and its README in docs/TEMPLATE_README.md.

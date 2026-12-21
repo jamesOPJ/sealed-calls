@@ -1426,7 +1426,7 @@ async function unlock(id) {
     </div>
     <ul class="facts">
       <li><b>You get:</b> the direction (up or down) and the exact target price now, while it can still be traded. Everyone else sees it only once it settles.</li>
-      <li><b>If it is not at the target when it ends:</b> your ${bnb(c.price)} comes back to this wallet automatically, a few minutes after the end.</li>
+      <li><b>If it is not at the target when it ends:</b> your ${bnb(c.price)} comes back to this wallet a few minutes after the end.</li>
       <li><b>If it is:</b> the caller keeps it (10% goes to the platform).</li>
       <li>After paying, you sign one free message to read it. No second payment.</li>
     </ul>
