@@ -15,6 +15,7 @@ import {
   ContractFunctionRevertedError,
 } from 'viem';
 import { bscTestnet as chain, bsc, sepolia as viemSepolia } from 'viem/chains';
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import artifact from '../../artifacts/contracts/SealedCalls.sol/SealedCalls.json';
 import {
   RPC,
@@ -58,6 +59,7 @@ const S = {
   market: null,
   priceBook: null,
   account: null,
+  trial: null, // the test wallet kept in this browser, when that is the one in use
   balance: null,
   myName: '',
   owed: 0n,
@@ -107,7 +109,9 @@ const hue = (addr, i) => parseInt(addr.slice(2 + i * 6, 8 + i * 6), 16) % 360;
 const demoTag = (addr) =>
   S.demo?.has(String(addr).toLowerCase())
     ? ` <span class="tag demo" title="A demo account run by the author, to keep calls on the site">demo</span>`
-    : '';
+    : S.trialSet?.has(String(addr).toLowerCase())
+      ? ` <span class="tag trial" title="A test wallet made on this site by a visitor">trial</span>`
+      : '';
 
 function avatar(addr, name, cls = '') {
   const letter = [...(name || '').trim()][0] || addr.slice(2, 3);
@@ -158,6 +162,7 @@ async function api(path, params = {}) {
   S.market = d.market;
   S.priceBook = d.priceBook;
   S.demo = new Set(d.demoAccounts || []);
+  S.trialSet = new Set(d.trialAccounts || []);
   return d;
 }
 
@@ -285,7 +290,17 @@ function modal(title, html) {
   return close;
 }
 
+// A test wallet signs by itself, so the steps that say "in your wallet" lose those words.
+const ask = (s) =>
+  S.trial
+    ? s
+        .replace(/^Confirm in your wallet$/, 'Sign and send')
+        .replace(/ \(confirm in your wallet\)$/, '')
+        .replace(/ in your wallet$/, '')
+    : s;
+
 function progress(title, steps) {
+  steps = steps.map(ask);
   modal(
     title,
     `<ul class="progress">${steps.map((s, i) => `<li id="ps${i}"><i></i><div>${esc(s)}<small></small></div></li>`).join('')}</ul><div class="msg" id="psMsg"></div><div id="psAfter"></div>`,
@@ -334,6 +349,7 @@ function renderLinks() {
 
 function renderWallet() {
   const b = $('walletBtn');
+  $('trialHome').hidden = !!S.account;
   if (!S.account) {
     b.className = 'wallet-btn disconnected';
     b.innerHTML = 'Connect wallet';
@@ -341,7 +357,7 @@ function renderWallet() {
   }
   b.className = 'wallet-btn';
   const bal = S.balance == null ? '' : `<small>${Number(formatEther(S.balance)).toFixed(3)} tBNB</small>`;
-  b.innerHTML = `${avatar(S.account, S.myName, 'sm')}<span>${esc(S.myName || short(S.account))}</span>${bal}`;
+  b.innerHTML = `${avatar(S.account, S.myName, 'sm')}<span>${esc(S.myName || short(S.account))}${S.trial ? ' <em class="trial-mark">test</em>' : ''}</span>${bal}`;
 }
 
 function renderKpis() {
@@ -1066,28 +1082,154 @@ const toMainnet = () =>
     blockExplorerUrls: [MAINNET_EXPLORER],
   });
 
-async function connect() {
-  if (!window.ethereum) {
+// Connecting offers two ways: the visitor's browser wallet, or a test wallet made in this browser.
+function connect() {
+  return new Promise((resolve) => {
+    const hasWallet = !!window.ethereum;
+    const again = !!trialKey();
     modal(
-      'You need a browser wallet',
-      `<p>To unlock or post a call, install <a href="https://metamask.io/download/">MetaMask</a> (or another browser wallet), then come back. On a phone, open this page in the MetaMask app's browser.</p><p class="msg">Without a wallet you can still read every call, record and result on this page.</p>`,
+      'Connect a wallet',
+      `<div class="choices">
+        <div class="choice">
+          ${hasWallet ? `<button class="primary big" id="useBrowser">Use my browser wallet</button>` : `<a class="ghost big" href="https://metamask.io/download/" target="_blank" rel="noopener">Install MetaMask</a>`}
+          <p class="msg">${hasWallet ? 'MetaMask or another wallet, switched to BNB Chain testnet.' : 'No browser wallet found. On a phone, open this page in the MetaMask app.'}</p>
+        </div>
+        <div class="choice">
+          <button class="${hasWallet ? 'ghost' : 'primary'} big" id="useTrial">${again ? 'Use my test wallet again' : 'No wallet? Use a test wallet'}</button>
+          <p class="msg">${again ? 'The test wallet this browser made before.' : `Made in this browser in one click, with ${TRIAL_BNB} test BNB from this site: enough to unlock a call and post one.`} Testnet only: test BNB is worth nothing.</p>
+        </div>
+      </div>
+      <p class="msg">Without a wallet you can still read every call, record and result on this page.</p>`,
     );
-    return false;
-  }
+    const close = (v) => {
+      $('modal').hidden = true;
+      resolve(v);
+    };
+    $('modalX').onclick = () => close(false);
+    $('modal').onclick = (e) => e.target === $('modal') && close(false);
+    if (hasWallet) $('useBrowser').onclick = () => connectBrowser().then(resolve);
+    $('useTrial').onclick = () => connectTrial().then(resolve);
+  });
+}
+
+async function connectBrowser() {
   try {
     const [addr] = await window.ethereum.request({ method: 'eth_requestAccounts' });
     await toTestnet();
+    $('modal').hidden = true;
+    S.trial = null;
+    forgetTrialMode();
     S.account = addr;
     window.ethereum.on?.('accountsChanged', () => location.reload());
-    setTimeout(() => warmDecryption().catch(() => {}), 1500); // ready before the first unlock
-    await refreshWallet();
-    renderPost();
-    await refreshVisible();
+    await connected();
     return true;
   } catch (e) {
     modal('Could not connect', `<p class="err">${esc(errText(e))}</p>`);
     return false;
   }
+}
+
+async function connected() {
+  setTimeout(() => warmDecryption().catch(() => {}), 1500); // ready before the first unlock
+  await refreshWallet();
+  renderPost();
+  await refreshVisible();
+}
+
+// ---------------------------------------------------------------- test wallet
+
+// A visitor without a browser wallet can use a test wallet made in this browser. Its key is kept in this browser's storage
+// (testnet only), and the site sends it a little test BNB once (web/server.mjs, /api/faucet).
+const TRIAL_KEY = 'sealedcalls:trial';
+const TRIAL_MODE = 'sealedcalls:trial-on';
+const TRIAL_BNB = 0.006;
+const store = {
+  get: (k) => {
+    try {
+      return localStorage.getItem(k);
+    } catch {
+      return null;
+    }
+  },
+  set: (k, v) => {
+    try {
+      localStorage.setItem(k, v);
+    } catch {}
+  },
+  del: (k) => {
+    try {
+      localStorage.removeItem(k);
+    } catch {}
+  },
+};
+const trialKey = () => store.get(TRIAL_KEY);
+const forgetTrialMode = () => store.del(TRIAL_MODE);
+
+function useTrial() {
+  let key = trialKey();
+  if (!key) {
+    key = generatePrivateKey();
+    store.set(TRIAL_KEY, key);
+  }
+  S.trial = privateKeyToAccount(key);
+  S.account = S.trial.address;
+  store.set(TRIAL_MODE, '1');
+}
+
+async function connectTrial() {
+  const fresh = !trialKey();
+  useTrial();
+  await refreshWallet().catch(() => {});
+  // Test BNB only for a wallet the site has not funded before.
+  const funded = S.trialSet?.has(S.account.toLowerCase());
+  if (!fresh && (funded || (S.balance ?? 0n) >= parseEther('0.001'))) {
+    $('modal').hidden = true;
+    await connected();
+    return true;
+  }
+  const job = progress('Setting up your test wallet', [
+    'Make a wallet in this browser',
+    `Get ${TRIAL_BNB} test BNB from this site`,
+    'Wait for the block',
+  ]);
+  try {
+    job.step(0);
+    job.note(short(S.account));
+    job.step(1);
+    const signature = await S.trial.signMessage({ message: `Sealed Calls test wallet ${S.account.toLowerCase()}` });
+    const r = await fetch('/api/faucet', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ address: S.account, signature }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error || `The faucet answered ${r.status}.`);
+    job.step(2);
+    await waitTx(d.hash);
+    S.trialSet?.add(S.account.toLowerCase());
+    await connected();
+    job.done(
+      `<p class="msg good">Ready: ${bnb(formatEther(S.balance ?? 0n))} in your test wallet. Unlock a call, or post your own.</p><p class="msg">It lives in this browser only. The wallet button at the top shows it, and lets you stop using it.</p>`,
+    );
+    return true;
+  } catch (e) {
+    job.fail(e);
+    await connected().catch(() => {});
+    return false;
+  }
+}
+
+function stopTrial() {
+  S.trial = null;
+  S.account = null;
+  S.balance = null;
+  S.myName = '';
+  S.owed = 0n;
+  forgetTrialMode();
+  $('modal').hidden = true;
+  renderWallet();
+  renderPost();
+  refreshVisible();
 }
 
 function accountModal() {
@@ -1101,8 +1243,14 @@ function accountModal() {
     <div class="bill"><span class="sub">Balance (testnet)</span><span>${bnb(formatEther(S.balance ?? 0n))}</span></div>
     ${owed}
     <p><button class="primary" id="nameBtn">${S.myName ? 'Change my name' : 'Set my name'}</button> <button class="ghost" id="myCallsBtn">My calls</button> <a class="ghost" href="#caller/${S.account}" id="myRecordBtn">My record</a></p>
-    <p class="msg">Need test BNB? <a href="${FAUCET}">BNB Chain faucet</a> (or the faucet bot in the BNB Chain Telegram).</p>`,
+    ${
+      S.trial
+        ? `<p class="msg"><b>Test wallet, made in this browser.</b> Its key is kept in this browser's storage: clearing the site's data deletes it. Testnet only.</p>
+    <p><button class="ghost" id="stopTrial">Stop using the test wallet</button></p>`
+        : `<p class="msg">Need test BNB? <a href="${FAUCET}">BNB Chain faucet</a> (or the faucet bot in the BNB Chain Telegram).</p>`
+    }`,
   );
+  if ($('stopTrial')) $('stopTrial').onclick = stopTrial;
   $('nameBtn').onclick = editName;
   $('myRecordBtn').onclick = () => ($('modal').hidden = true);
   $('myCallsBtn').onclick = () => {
@@ -1210,9 +1358,13 @@ async function feesOn(client) {
 
 // Every Sealed Calls write goes to testnet; switch back first if a trade left the wallet on mainnet.
 async function write(args) {
+  return (await testnetSigner()).writeContract({ address: S.market, abi, ...(await feesOn(publicClient)), ...args });
+}
+// The test wallet signs in the page and sends through the testnet RPC; a browser wallet is switched to testnet first.
+async function testnetSigner() {
+  if (S.trial) return createWalletClient({ account: S.trial, chain, transport: http(RPC) });
   await toTestnet();
-  const wallet = createWalletClient({ account: S.account, chain, transport: custom(window.ethereum) });
-  return wallet.writeContract({ address: S.market, abi, ...(await feesOn(publicClient)), ...args });
+  return createWalletClient({ account: S.account, chain, transport: custom(window.ethereum) });
 }
 
 async function waitTx(hash, client = publicClient, explorer = EXPLORER) {
@@ -1229,10 +1381,11 @@ function tradeModal(c) {
   const links = `<a class="ghost" href="${fourMemeTokenUrl(c.token)}" target="_blank" rel="noopener">Open on four.meme</a>${c.graduated ? ` <a class="ghost" href="${pancakeSwapUrl(c.token)}" target="_blank" rel="noopener">Swap on PancakeSwap</a>` : ''}`;
   const warning = `<p class="warn"><b>Mainnet, real BNB.</b> This trades on BNB Chain mainnet, not the testnet the calls run on. <b>Use a different wallet</b> from the one that unlocked this call: buyers' addresses are public, so a buy right after unlocking tells anyone watching which way the call goes. To switch, change the account in your wallet: this tab keeps the call you read until you close it.</p>`;
   // In-app buys only through classic Four.meme's TokenManager2; OpenFour tokens open on four.meme.
-  const inApp = up && !c.graduated && c.quoteSymbol === 'BNB' && c.source !== 'openfour';
+  // A test wallet holds test BNB only, so it never buys on mainnet.
+  const inApp = up && !c.graduated && c.quoteSymbol === 'BNB' && c.source !== 'openfour' && !S.trial;
   modal(
     `Trade ${c.asset} on Four.meme`,
-    `${warning}
+    `${S.trial ? `<p class="warn"><b>Mainnet, real BNB.</b> Your test wallet holds test BNB only, so it cannot buy here. Trading needs your own wallet on BNB Chain mainnet.</p>` : warning}
     ${
       inApp
         ? `<label class="field">Spend (BNB, mainnet)<input id="tAmount" type="number" min="0.001" step="0.001" value="0.01" inputmode="decimal"></label>
@@ -1329,8 +1482,8 @@ function warmDecryption() {
 let permit = null;
 async function getPermit(f) {
   if (permit && same(permit.account, S.account) && permit.until > now() + 60) return permit;
-  await toTestnet();
-  const signer = createWalletClient({ account: S.account, chain, transport: custom(window.ethereum) });
+  // The test wallet's key object signs in the page; a wallet client would send the request to the RPC, which cannot sign.
+  const signer = S.trial ?? (await testnetSigner());
   const transportKeyPair = await warmDecryption();
   const startTimestamp = Math.floor(now());
   const signedPermit = await f.signDecryptionPermit({
@@ -1354,7 +1507,9 @@ async function decryptCall(c, job, base) {
     base + 1,
     signed
       ? 'Already signed in this session.'
-      : "Your wallet asks now. Free: it proves to Zama's key holders that this wallet may read the call. No transaction.",
+      : S.trial
+        ? "Your test wallet signs it now. Free: it proves to Zama's key holders that this wallet may read the call."
+        : "Your wallet asks now. Free: it proves to Zama's key holders that this wallet may read the call. No transaction.",
   );
   const p = await getPermit(f);
   job.step(base + 2, "About 5 seconds: Zama's key holders send the call to this browser, encrypted for its key.");
@@ -1598,11 +1753,20 @@ async function route() {
 const sharedPath = location.pathname.match(/^\/c\/(\d+)\/?$/);
 if (sharedPath) history.replaceState(null, '', `/#call/${sharedPath[1]}`);
 $('walletBtn').onclick = () => (S.account ? accountModal() : connect());
+$('trialLink').onclick = (e) => {
+  e.preventDefault();
+  connectTrial();
+};
+if (store.get(TRIAL_MODE) && trialKey()) {
+  useTrial();
+  setTimeout(() => warmDecryption().catch(() => {}), 1500);
+}
 renderWallet();
 window.addEventListener('hashchange', route);
 wireForm();
 wireLists();
 await loadSummary().catch((e) => ($('callsGrid').innerHTML = `<p class="empty err">${esc(e.message)}</p>`));
+if (S.trial) refreshWallet().catch(() => {}); // needs the contract address from the summary
 await route();
 // With nothing open, start on ended calls so a first visit sees results instead of an empty list.
 if (currentTab() === 'calls' && S.calls.status === 'open' && !S.calls.total) {

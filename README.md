@@ -12,7 +12,7 @@ For callers, it is a way to prove an edge without giving the calls away: anyone 
 
 Video (2:15): https://youtu.be/p6pwJ6-w1ng
 
-Live demo: https://sealed-calls.kubrai.xyz (calls on BNB Chain testnet; token prices from BNB Chain mainnet). Every call has a page that shows who can read it and every transaction it went through, for example [a settled call](https://sealed-calls.kubrai.xyz/c/0).
+Live demo: https://sealed-calls.kubrai.xyz (calls on BNB Chain testnet; token prices from BNB Chain mainnet). Every call has a page that shows who can read it and every transaction it went through, for example [a settled call](https://sealed-calls.kubrai.xyz/c/0). No wallet needed to try it: the site can make a test wallet in your browser and send it 0.006 test BNB, enough to unlock a call and post one.
 
 | Contract (BNB Chain testnet)                    | Address                                                                                                                        |
 | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
@@ -152,6 +152,7 @@ After unlocking an up call on a classic Four.meme token still on its bonding cur
 - Token prices are **real mainnet prices**, copied by the relay (not read on-chain by the contract).
 - The contract tests run on Zama's **FHEVM mock**; the live demo runs on Zama's real testnet protocol and key holders.
 - `DEMO_FAKE` fills the demo server with synthetic calls to test paging and ranking at scale; it is never set on the public site.
+- Test wallets: a visitor without a browser wallet can make one in the page (viem, key kept in the browser's storage, testnet only). The site sends it 0.006 test BNB once, from a wallet that only holds test BNB, on a request signed by the new wallet (`/api/faucet` in `web/server.mjs`; 3 per network and 30 a day). The site tags these wallets _trial_.
 - Demo accounts: `demo-caller` (`scripts/demo-caller.mjs` keeps one call open, posting a 24-hour call when none is running), `moonwatch`, `月線哥` and the test buyer `0xda1D…d831` are the author's own wallets. The site tags them _demo_.
 
 ## Tests
@@ -204,7 +205,7 @@ MARKET_ADDRESS=0xc5a26D0AC645c71174d0dCbF1195ff8d9c2f0a2a PRICEBOOK_ADDRESS=0x20
   START_BLOCK=149363070 node server.mjs   # http://127.0.0.1:5058
 ```
 
-The page needs a browser wallet with a little test BNB to post or unlock ([faucet](https://www.bnbchain.org/en/testnet-faucet)); without one it is read-only, and every call page's check panel still works.
+The page needs a browser wallet with a little test BNB to post or unlock ([faucet](https://www.bnbchain.org/en/testnet-faucet)), or a test wallet made in the page: set `FAUCET_KEY_FILE` (a file with a testnet key, read by name `FAUCET_KEY_NAME`) and the site funds each one from it. Without either it is read-only, and every call page's check panel still works.
 
 ## Known limitations
 
@@ -217,18 +218,18 @@ The page needs a browser wallet with a little test BNB to post or unlock ([fauce
 
 ## Files
 
-| File                                                   | Role                                                                                                                                                 |
-| ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `contracts/SealedCalls.sol`                            | The market: names, post, buy, settle, finalize, refund, reveal, void, withdraw                                                                       |
-| `contracts/feeds/PriceBook.sol`                        | Relayed price rounds per token, each with its mainnet block                                                                                          |
-| `test/SealedCalls.ts`, `contracts/test/Recipients.sol` | Tests, with a hostile recipient                                                                                                                      |
-| `scripts/relay.mjs`, `scripts/fourmeme-price.mjs`      | Price relay from mainnet (Four.meme helper, OpenFour Tools, PancakeSwap pools)                                                                       |
-| `scripts/keeper.mjs`                                   | Settles, finalizes, refunds                                                                                                                          |
-| `scripts/mutation-check.mjs`                           | Removes each guard in turn and checks a test fails                                                                                                   |
-| `ignition/`                                            | Deployment modules (PriceBook, SealedCalls) and the BNB Chain testnet deployment record                                                              |
-| `web/server.mjs`                                       | Demo server: in-memory index of calls, access grants and receipts; paged, sorted queries; link pages                                                 |
-| `web/og.mjs`                                           | Link previews for shared calls (`/c/<id>`): page meta and a 1200x630 image; an open call's preview shows only what is public                         |
-| `web/src/`                                             | Demo site (Vite, viem, `@fhevm/sdk`); `web/e2e/` its browser test. `DEMO_FAKE=600` fills the server with synthetic calls to check paging and ranking |
+| File                                                   | Role                                                                                                                                                                                                                                                      |
+| ------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `contracts/SealedCalls.sol`                            | The market: names, post, buy, settle, finalize, refund, reveal, void, withdraw                                                                                                                                                                            |
+| `contracts/feeds/PriceBook.sol`                        | Relayed price rounds per token, each with its mainnet block                                                                                                                                                                                               |
+| `test/SealedCalls.ts`, `contracts/test/Recipients.sol` | Tests, with a hostile recipient                                                                                                                                                                                                                           |
+| `scripts/relay.mjs`, `scripts/fourmeme-price.mjs`      | Price relay from mainnet (Four.meme helper, OpenFour Tools, PancakeSwap pools)                                                                                                                                                                            |
+| `scripts/keeper.mjs`                                   | Settles, finalizes, refunds                                                                                                                                                                                                                               |
+| `scripts/mutation-check.mjs`                           | Removes each guard in turn and checks a test fails                                                                                                                                                                                                        |
+| `ignition/`                                            | Deployment modules (PriceBook, SealedCalls) and the BNB Chain testnet deployment record                                                                                                                                                                   |
+| `web/server.mjs`                                       | Demo server: in-memory index of calls, access grants and receipts; paged, sorted queries; link pages                                                                                                                                                      |
+| `web/og.mjs`                                           | Link previews for shared calls (`/c/<id>`): page meta and a 1200x630 image; an open call's preview shows only what is public                                                                                                                              |
+| `web/src/`                                             | Demo site (Vite, viem, `@fhevm/sdk`); `web/e2e/` its browser tests (`browser-e2e.cjs` with an injected wallet, `trial-e2e.cjs` with none: test wallet, unlock, reload). `DEMO_FAKE=600` fills the server with synthetic calls to check paging and ranking |
 
 ## License
 

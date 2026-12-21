@@ -4,10 +4,11 @@
 // records computed from the calls, and a per-token cache of relayed price rounds from the PriceBook.
 // MARKET_ADDRESS and PRICEBOOK_ADDRESS pick the contracts; START_BLOCK is their deployment block.
 import { createServer } from 'node:http';
-import { readFileSync, existsSync, statSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, statSync } from 'node:fs';
 import { extname, join, normalize } from 'node:path';
 import { gzipSync } from 'node:zlib';
-import { createPublicClient, http, parseAbi, parseAbiItem, isAddress } from 'viem';
+import { createPublicClient, createWalletClient, http, parseAbi, parseAbiItem, parseEther, isAddress, getAddress, verifyMessage } from 'viem';
+import { privateKeyToAccount } from 'viem/accounts';
 import { bsc, bscTestnet } from 'viem/chains';
 import { RPC, MAINNET_RPC, STATUS } from './src/config.js';
 import { priceReader, launchKind, OPENFOUR_PHASE } from '../scripts/fourmeme-price.mjs';
@@ -827,8 +828,78 @@ function sendJson(req, res, status, body) {
   res.end(data);
 }
 
+// ---------------------------------------------------------------- test-wallet faucet (testnet only)
+
+// A visitor without a wallet can make one in the browser; this sends it a little test BNB, once per address, a few per
+// IP a day and FAUCET_DAILY a day in all, from a wallet that only ever holds test BNB. Off when FAUCET_KEY_FILE is unset.
+const FAUCET_AMOUNT = parseEther(process.env.FAUCET_AMOUNT || '0.005');
+const FAUCET_DAILY = Number(process.env.FAUCET_DAILY || 30);
+const FAUCET_PER_IP = Number(process.env.FAUCET_PER_IP || 3);
+const FAUCET_STATE = new URL('./faucet-state.json', import.meta.url);
+let faucetAccount = null;
+if (process.env.FAUCET_KEY_FILE) {
+  const name = process.env.FAUCET_KEY_NAME || 'PRIVATE_KEY';
+  const line = readFileSync(process.env.FAUCET_KEY_FILE, 'utf8')
+    .split('\n')
+    .find((l) => l.startsWith(name + '='));
+  let k = line.slice(name.length + 1).trim().replace(/^["']|["']$/g, '');
+  faucetAccount = privateKeyToAccount(k.startsWith('0x') ? k : '0x' + k);
+}
+const faucet = existsSync(FAUCET_STATE) ? JSON.parse(readFileSync(FAUCET_STATE)) : { funded: {}, log: [] };
+let faucetQueue = Promise.resolve();
+// The request is signed by the test wallet itself, so nobody can have someone else's address funded or tagged "trial".
+const faucetMessage = (address) => `Sealed Calls test wallet ${address.toLowerCase()}`;
+async function drip(address, signature, ip) {
+  if (!faucetAccount) return [503, 'Test wallets are not available right now.'];
+  if (!isAddress(address, { strict: false })) return [400, 'Not an address.'];
+  const to = getAddress(address.toLowerCase());
+  const signed = await verifyMessage({ address: to, message: faucetMessage(to), signature }).catch(() => false);
+  if (!signed) return [400, 'The request was not signed by this wallet.'];
+  // One at a time: every check runs again inside the queue, so two requests for one address cannot both pass.
+  const run = faucetQueue.then(async () => {
+    if (faucet.funded[lc(to)]) return [409, 'This test wallet has had its test BNB already.'];
+    const day = Date.now() - 86_400_000;
+    faucet.log = faucet.log.filter(([t]) => t > day);
+    if (faucet.log.length >= FAUCET_DAILY) return [429, "Today's test BNB for trial wallets is used up. Try again tomorrow."];
+    if (faucet.log.filter(([, who]) => who === ip).length >= FAUCET_PER_IP)
+      return [429, 'This network has made enough test wallets today.'];
+    if ((await client.getBalance({ address: to })) >= parseEther('0.003')) return [409, 'This wallet already has test BNB.'];
+    if ((await client.getBalance({ address: faucetAccount.address })) < FAUCET_AMOUNT + parseEther('0.0002'))
+      return [503, 'Test wallets have run out of test BNB for now. Use a browser wallet, or try again later.'];
+    const wallet = createWalletClient({ account: faucetAccount, chain: bscTestnet, transport: http(RPC) });
+    const fee = 100_000_000n; // 0.1 gwei floor, as everywhere: testnet RPCs sometimes report 0
+    const hash = await wallet.sendTransaction({ to, value: FAUCET_AMOUNT, maxFeePerGas: fee * 2n, maxPriorityFeePerGas: fee });
+    faucet.funded[lc(to)] = Date.now();
+    faucet.log.push([Date.now(), ip]);
+    writeFileSync(FAUCET_STATE, JSON.stringify(faucet));
+    return [200, null, hash];
+  });
+  faucetQueue = run.catch(() => {});
+  try {
+    return await run;
+  } catch (e) {
+    console.error('faucet error', String(e.shortMessage || e.message).split('\n')[0].slice(0, 160));
+    return [503, 'The test-BNB faucet could not send right now. Try again in a minute.'];
+  }
+}
+const readBody = (req) =>
+  new Promise((resolve) => {
+    let b = '';
+    req.on('data', (c) => (b.length < 2048 ? (b += c) : req.destroy()));
+    req.on('end', () => resolve(b));
+  });
+
 createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
+  if (url.pathname === '/api/faucet' && req.method === 'POST') {
+    let body = {};
+    try {
+      body = JSON.parse(await readBody(req)) || {};
+    } catch {}
+    const ip = String(req.headers['cf-connecting-ip'] || req.socket.remoteAddress || '');
+    const [status, error, hash] = await drip(String(body.address || ''), String(body.signature || ''), ip);
+    return sendJson(req, res, status, error ? { error } : { ok: true, hash, amount: Number(FAUCET_AMOUNT) / 1e18 });
+  }
   if (url.pathname.startsWith('/api/')) {
     if (!idx.updatedAt && !process.env.DEMO_FAKE) await refresh();
     if (!idx.updatedAt)
@@ -837,6 +908,7 @@ createServer(async (req, res) => {
       market: MARKET,
       priceBook: PRICEBOOK,
       demoAccounts: DEMO_ACCOUNTS,
+      trialAccounts: Object.keys(faucet.funded),
       now: Math.floor(Date.now() / 1000),
       updatedAt: idx.updatedAt,
     };

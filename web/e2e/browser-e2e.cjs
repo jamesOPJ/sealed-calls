@@ -126,6 +126,9 @@ const waitModal = (page, re, ms = 300000) =>
     const { page, errors } = await open(browser, { width: 1280, height: 900 }, wallet)
     await page.goto(SITE, { waitUntil: "networkidle0", timeout: 60000 })
     await page.click("#walletBtn")
+    // The wallet button offers the browser wallet or a test wallet; this test uses the injected browser wallet.
+    await page.waitForSelector("#useBrowser", { timeout: 30000 })
+    await page.$eval("#useBrowser", (e) => e.click())
     await page.waitForFunction(() => !document.getElementById("walletBtn").classList.contains("disconnected"), { timeout: 30000 })
     let ok = false
     try {

@@ -33,3 +33,6 @@ web/e2e/out/
 web/dist-next/
 web-old/
 scripts/relay-state*.json
+
+# test-wallet faucet records (server)
+web/faucet-state.json
