@@ -103,6 +103,12 @@ function span(sec) {
 const pct = (x) => (x == null ? '—' : `${Math.round(x * 100)}%`);
 const signed = (x) => (x > 0 ? `+${x}` : `${x}`);
 const hue = (addr, i) => parseInt(addr.slice(2 + i * 6, 8 + i * 6), 16) % 360;
+// The author's own wallets carry a "demo" tag wherever a name is shown.
+const demoTag = (addr) =>
+  S.demo?.has(String(addr).toLowerCase())
+    ? ` <span class="tag demo" title="A demo account run by the author, to keep calls on the site">demo</span>`
+    : '';
+
 function avatar(addr, name, cls = '') {
   const letter = [...(name || '').trim()][0] || addr.slice(2, 3);
   return `<span class="avatar ${cls}" style="--h1:${hue(addr, 0)};--h2:${hue(addr, 1)}">${esc(letter.toUpperCase())}</span>`;
@@ -151,6 +157,7 @@ async function api(path, params = {}) {
   if (!r.ok) throw new Error(d.error || r.status);
   S.market = d.market;
   S.priceBook = d.priceBook;
+  S.demo = new Set(d.demoAccounts || []);
   return d;
 }
 
@@ -450,11 +457,13 @@ function callCard(c, { hideCaller = false } = {}) {
   } else {
     foot = `<p>${c.buyers} unlocked · price ${bnb(c.price)}</p>`;
   }
-  foot += `<button type="button" class="share-btn" data-share="${c.id}">Share ↗</button>`;
+  // Every card leads to its own page, where the access list and the receipts can be checked.
+  const onPage = currentTab() === 'call';
+  foot += `<div class="card-links">${onPage ? '' : `<a class="card-link" href="#call/${c.id}">Details · check it yourself →</a>`}<button type="button" class="share-btn" data-share="${c.id}">Share ↗</button></div>`;
 
   const who = hideCaller
     ? ''
-    : `<div class="who"><a class="who-link" href="#caller/${c.caller}" title="See this caller's record">${avatar(c.caller, c.callerName)}<span class="who-text"><b>${esc(c.callerName || short(c.caller))}</b><span>${short(c.caller)}${mine ? ' · you' : ''}</span></span></a>${recordHtml(c.callerRecord)}</div>`;
+    : `<div class="who"><a class="who-link" href="#caller/${c.caller}" title="See this caller's record">${avatar(c.caller, c.callerName)}<span class="who-text"><b>${esc(c.callerName || short(c.caller))}${demoTag(c.caller)}</b><span>${short(c.caller)}${mine ? ' · you' : ''}</span></span></a>${recordHtml(c.callerRecord)}</div>`;
   return `<article class="call">
     ${who}
     <div class="asset-line">${tokenLine(c)}${pill}</div>
@@ -613,7 +622,8 @@ const aclAbi = parseAbi([
   'function isAllowedForDecryption(bytes32 handle) view returns (bool)',
 ]);
 const txLink = (tx, text = 'tx') => `<a href="${EXPLORER}/tx/${tx}" target="_blank" rel="noopener">${text}</a>`;
-const addrLink = (a) => `<a href="${EXPLORER}/address/${a}" target="_blank" rel="noopener">${short(a)}</a>`;
+const addrLink = (a) =>
+  `<a href="${EXPLORER}/address/${a}" target="_blank" rel="noopener">${short(a)}</a>${demoTag(a)}`;
 
 async function loadProof(c) {
   let d;
@@ -807,7 +817,7 @@ function renderCallers() {
         .map(
           (c) => `<a class="caller-row" href="#caller/${c.address}">
         <span class="rank" title="${c.rank ? '' : `Ranked after ${MIN_RANKED} settled calls`}">${c.rank ? `#${c.rank}` : '—'}</span>
-        <div class="who">${avatar(c.address, c.name)}<span class="who-text"><b>${esc(c.name || short(c.address))}</b><span>${short(c.address)}${same(c.address, S.account) ? ' · you' : ''}</span></span></div>
+        <div class="who">${avatar(c.address, c.name)}<span class="who-text"><b>${esc(c.name || short(c.address))}${demoTag(c.address)}</b><span>${short(c.address)}${same(c.address, S.account) ? ' · you' : ''}</span></span></div>
         <div class="stat"><b><span style="color:var(--up)">${c.right}</span> – <span style="color:var(--down)">${c.wrong}</span></b><span>right – wrong</span></div>
         <div class="stat hide-sm"><b>${c.settled ? rightRate(c) : '—'}</b><span>of calls right</span><div class="bar"><i style="width:${(c.hitRate ?? 0) * 100}%"></i></div></div>
         <div class="stat hide-sm"><b>${c.avgMoveBps == null ? '—' : pctMove(c.avgMoveBps)}</b><span>average target</span></div>
@@ -825,7 +835,7 @@ function renderProfile() {
   if (!c) return;
   const n = c.settled || 0;
   $('profile').innerHTML =
-    `<div class="profile-head">${avatar(c.address, c.name)}<div><h2>${esc(c.name || short(c.address))}</h2><span><a href="${EXPLORER}/address/${c.address}">${c.address}</a>${same(c.address, S.account) ? ' · you' : ''}</span></div></div>
+    `<div class="profile-head">${avatar(c.address, c.name)}<div><h2>${esc(c.name || short(c.address))}${demoTag(c.address)}</h2><span><a href="${EXPLORER}/address/${c.address}">${c.address}</a>${same(c.address, S.account) ? ' · you' : ''}</span></div></div>
     <div class="stats">
       <div><b>${c.rank ? `#${c.rank}` : '—'}</b><span>${c.rank ? 'rank' : `ranked after ${MIN_RANKED} settled calls`}</span></div>
       <div><b><span style="color:var(--up)">${c.right ?? 0}</span> – <span style="color:var(--down)">${c.wrong ?? 0}</span></b><span>right – wrong</span></div>
