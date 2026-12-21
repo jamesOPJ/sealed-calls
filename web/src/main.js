@@ -22,6 +22,7 @@ import {
   EXPLORER,
   SOURCIFY,
   REPO,
+  VIDEO,
   FAUCET,
   MIN_BOND_BNB,
   POST_FEE_BNB,
@@ -319,6 +320,7 @@ function renderLinks() {
     `<a href="${SOURCIFY}${S.market}">Verified source</a>`,
   ];
   if (REPO) links.push(`<a href="${REPO}">Code</a>`);
+  if (VIDEO) links.push(`<a href="${VIDEO}">Video</a>`);
   $('footLinks').innerHTML = links.join(' · ');
   $('howLinks').innerHTML = links.join(' · ');
 }

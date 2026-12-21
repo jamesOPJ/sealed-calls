@@ -8,6 +8,8 @@ Sealed Calls puts the call itself on BNB Chain, encrypted. A caller posts "up at
 
 Until now a call was either public (checkable, but people who did not pay trade on it first) or private (sellable, but the record is screenshots). Encrypted on-chain, it can be both: private while it is for sale, checkable for ever after.
 
+Video (2:15): https://youtu.be/p6pwJ6-w1ng
+
 Live demo: https://sealed-calls.kubrai.xyz (calls on BNB Chain testnet; token prices from BNB Chain mainnet). Every call has a page that shows who can read it and every transaction it went through, for example [a settled call](https://sealed-calls.kubrai.xyz/c/0).
 
 | Contract (BNB Chain testnet)                    | Address                                                                                                                        |
