@@ -165,6 +165,7 @@ void describe('SealedCalls', async function () {
 
     await ctx.market.write.buy([call.id], { account: buyerA.account, value: BNB(0.01) });
     await chainAhead();
+    assert.equal(await fhevm.helpers.decryptBool({ ebool: c.up, ...as(buyerA.account.address) }), true);
     assert.equal(await fhevm.helpers.decryptUint16({ euint16: c.moveBps, ...as(buyerA.account.address) }), 250);
     await assert.rejects(fhevm.helpers.decryptUint16({ euint16: c.moveBps, ...as(outsider.account.address) }));
   });
@@ -418,6 +419,42 @@ void describe('SealedCalls', async function () {
     assert.equal((await ctx.market.read.getCall([call.id])).status, Status.Void);
   });
 
+  void it('a call settles once: no second settle, finalize or void, so nothing is paid twice', async function () {
+    const ctx = await setup();
+    const call = await post(ctx, true, 200, BNB(0.01));
+    await ctx.market.write.buy([call.id], { account: buyerA.account, value: BNB(0.01) });
+    // Another caller's running call keeps BNB in the contract: a second payout would come out of it.
+    const other = await encryptCall(ctx.market.address, outsider.account.address, true, 200);
+    await ctx.market.write.post([OTHER, call.expiry, BNB(0.01), other.up, other.move, other.inputProof], {
+      account: outsider.account,
+      value: payFor(BNB(0.01)),
+    });
+    const c0 = await ctx.market.read.getCall([call.id]);
+    await assert.rejects(ctx.market.write.finalize([call.id, '0x', '0x']), /NotSettling/); // not settled yet
+    assert.equal(c0.status, Status.Open);
+
+    const entryRound = await pushAt(ctx, 600, call.postedAt + 300n);
+    const exitRound = await pushAt(ctx, 613, call.expiry + 300n);
+    await ctx.market.write.settle([call.id, entryRound, exitRound]);
+    await assert.rejects(ctx.market.write.settle([call.id, entryRound, exitRound]), /NotOpen/);
+
+    const c = await ctx.market.read.getCall([call.id]);
+    const { args } = await publicDecrypt([c.right, c.up, c.moveBps]);
+    const proof = [call.id, args.abiEncodedCleartexts as Hex, args.decryptionProof as Hex] as const;
+    await ctx.market.write.finalize(proof);
+    const callerAfter = await balance(caller.account.address);
+    await assert.rejects(ctx.market.write.finalize(proof), /NotSettling/); // the same valid proof again
+    await assert.rejects(ctx.market.write.settle([call.id, entryRound, exitRound]), /NotOpen/); // cannot be reopened
+    assert.equal(await balance(caller.account.address), callerAfter);
+
+    // The unpriced call is voided once; its bond cannot be taken out again.
+    await networkHelpers.time.increaseTo(call.expiry + 2n * HOUR + 1n);
+    await ctx.market.write.voidWithoutPrice([call.id + 1n]);
+    await assert.rejects(ctx.market.write.voidWithoutPrice([call.id + 1n]), /NotOpen/);
+    assert.equal(await balance(ctx.market.address), 0n);
+    assert.equal((await ctx.market.read.recordOf([outsider.account.address])).voided, 1);
+  });
+
   void it('voids a call when no price arrives at all', async function () {
     const ctx = await setup();
     const call = await post(ctx, true, 200);
@@ -463,6 +500,8 @@ void describe('SealedCalls', async function () {
     await ctx.market.write.refund([0n, hostileBuyer.address]);
     assert.equal(await ctx.market.read.owed([hostileBuyer.address]), BNB(0.01));
 
+    await assert.rejects(hostileBuyer.write.withdraw(), /TransferFailed/); // still rejecting: the amount stays owed
+    assert.equal(await ctx.market.read.owed([hostileBuyer.address]), BNB(0.01));
     await hostileBuyer.write.setMode([0]);
     await hostileBuyer.write.withdraw();
     assert.equal(await balance(hostileBuyer.address), BNB(0.01));

@@ -16,6 +16,7 @@ import {
 } from 'viem';
 import { bscTestnet as chain, bsc, sepolia as viemSepolia } from 'viem/chains';
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
+import { mountReplay } from './replay.js';
 import artifact from '../../artifacts/contracts/SealedCalls.sol/SealedCalls.json';
 import {
   RPC,
@@ -346,6 +347,8 @@ function renderLinks() {
   $('footLinks').innerHTML = links.join(' · ');
   $('howLinks').innerHTML = links.join(' · ');
 }
+
+mountReplay($('replay'));
 
 function renderWallet() {
   const b = $('walletBtn');
