@@ -19,6 +19,7 @@ export const helperAbi = parseAbi([
 ])
 export const erc20 = parseAbi(["function symbol() view returns (string)", "function name() view returns (string)", "function decimals() view returns (uint8)", "function balanceOf(address) view returns (uint256)"])
 const v2Factory = parseAbi(["function getPair(address, address) view returns (address)"])
+const v3Pool = parseAbi(["function slot0() view returns (uint160 sqrtPriceX96, int24, uint16, uint16, uint16, uint32, bool)", "function liquidity() view returns (uint128)", "function token0() view returns (address)"])
 const v2Pair = parseAbi(["function getReserves() view returns (uint112, uint112, uint32)", "function token0() view returns (address)"])
 
 /** Four.meme's helper returns version 0 for tokens it did not launch (including OpenFour tokens). */
@@ -35,6 +36,17 @@ const vaultAbi = parseAbi(["function phase() view returns (uint8)"])
 const toolsAbi = parseAbi([
   "function getCurveLiquiditySnapshot(address) view returns ((bool available, uint256 initialQuoteLiquidity, uint256 initialTokenLiquidity, uint256 currentQuoteLiquidity, uint256 currentTokenLiquidity, uint256 remainingForSale, uint256 totalRaised, uint256 lastPrice))"
 ])
+
+// Early Four.meme tokens whose liquidity is not in a burned PancakeSwap V2 pair. Each is priced from one PancakeSwap V3
+// pool against WBNB, named here by hand: its main market, checked on 2026-12-22. Because the address is fixed, no other
+// pool can take its place. The liquidity is not locked, so the pool counts only while there is enough at its price.
+const NAMED_POOLS = {
+  "0x86bb94ddd16efc8bc58e6b056e8df71d9e666429": "0x16969FA79651Bae11736F2f6576a86fE2726b42B", // TST, 1% fee
+  "0x5c85d6c6825ab4032337f11ee92a72df936b46f6": "0x90A54475D512B8f3852351611c38faD30a513491", // mubarak, 0.25% fee
+  "0x6d5ad1592ed9d6d1df9b93c793ab759573ed6714": "0xA5067360b13Fc7A2685Dc82dcD1bF2B4B8D7868B" // Broccoli, 1% fee
+}
+// Least liquidity in range, as the BNB side of a V2 pair of the same depth: moving the price 2% then costs about 0.5 BNB.
+const NAMED_POOL_MIN = 50n * 10n ** 18n
 // Vault phases: Created 0, Trading 1, MigratePending 2, Migrated 3, Terminal 4, SoldOut 5.
 export const OPENFOUR_PHASE = { CREATED: 0, TRADING: 1, MIGRATE_PENDING: 2, MIGRATED: 3, TERMINAL: 4, SOLD_OUT: 5 }
 
@@ -94,6 +106,17 @@ export function priceReader(mainnet) {
     return (rq * 10n ** BigInt(18 + td - qd)) / rt
   }
 
+  // Both sides have 18 decimals (Four.meme tokens and WBNB), so the ratio of raw units is the price.
+  async function namedPoolPrice(token, pool, blockNumber) {
+    const [slot0, liquidity, t0] = await Promise.all(["slot0", "liquidity", "token0"].map((functionName) => mainnet.readContract({ address: pool, abi: v3Pool, functionName, blockNumber })))
+    const sqrt = slot0[0] // sqrt(token1 per token0) x 2^96
+    if (sqrt === 0n) throw new Unpriced("its PancakeSwap pool is empty")
+    const tokenIs0 = t0.toLowerCase() === token.toLowerCase()
+    const bnbSide = tokenIs0 ? (liquidity * sqrt) / 2n ** 96n : (liquidity * 2n ** 96n) / sqrt
+    if (bnbSide < NAMED_POOL_MIN) throw new Unpriced("its PancakeSwap pool has too little liquidity")
+    return tokenIs0 ? (sqrt * sqrt * 10n ** 18n) / 2n ** 192n : (2n ** 192n * 10n ** 18n) / (sqrt * sqrt)
+  }
+
   return async function mainnetPrice(token, blockNumber) {
     const launch = await launchKind(mainnet, token, blockNumber)
     if (launch.kind === "openfour") {
@@ -125,6 +148,8 @@ export function priceReader(mainnet) {
       if (info[3] === 0n) throw new Error("no price on the curve yet")
       return (info[3] * 10n ** 18n) / 10n ** BigInt(qd)
     }
+    const named = NAMED_POOLS[token.toLowerCase()]
+    if (named) return namedPoolPrice(token, named, blockNumber)
     return pairPrice(token, quote, { raised: info[10], tokens: info[8] / 4n }, blockNumber) // 80% sold, 20% to the pool
   }
 }
