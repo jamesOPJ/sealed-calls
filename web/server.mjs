@@ -21,7 +21,7 @@ import {
 import { privateKeyToAccount } from 'viem/accounts';
 import { bsc, bscTestnet } from 'viem/chains';
 import { RPC, MAINNET_RPC, STATUS } from './src/config.js';
-import { priceReader, launchKind, OPENFOUR_PHASE } from '../scripts/fourmeme-price.mjs';
+import { priceReader, launchKind, OPENFOUR_PHASE, Unpriced } from '../scripts/fourmeme-price.mjs';
 import { callMeta, callImage, siteImage, html } from './og.mjs';
 
 const PORT = Number(process.env.PORT || 5058);
@@ -44,7 +44,7 @@ const bookAbi = artifact('feeds/PriceBook.sol/PriceBook.json');
 // called by pasting its address.
 const SUGGESTED = (
   process.env.SUGGESTED_TOKENS ||
-  '0xb64228EBE88E610E7Ae284C04eE0803E53Dcffff,0x86Bb94DdD16Efc8bc58e6b056e8df71D9e666429,0x9dEAD401e93DcBeeeCf7052C5482ec369dA7fFff,0xd4fF7C3292AF3868c9C12077481FbB9F20aCFfFF'
+  '0xb64228EBE88E610E7Ae284C04eE0803E53Dcffff,0x9dEAD401e93DcBeeeCf7052C5482ec369dA7fFff,0xd4fF7C3292AF3868c9C12077481FbB9F20aCFfFF'
 )
   .split(',')
   .filter(isAddress);
@@ -80,7 +80,11 @@ const erc20 = parseAbi([
   'function decimals() view returns (uint8)',
 ]);
 const client = createPublicClient({ chain: bscTestnet, transport: http(RPC, { timeout: 20_000 }) });
-const mainnet = createPublicClient({ chain: bsc, transport: http(MAINNET_RPC, { timeout: 20_000 }) });
+const mainnet = createPublicClient({
+  chain: bsc,
+  batch: { multicall: true }, // reads made at the same moment go out as one request
+  transport: http(MAINNET_RPC, { timeout: 20_000 }),
+});
 const mainnetPrice = priceReader(mainnet);
 const FINAL = new Set(['Right', 'Wrong']);
 const ZERO = '0x0000000000000000000000000000000000000000';
@@ -157,7 +161,8 @@ async function mainnetToken(token) {
       }
     }
   } catch {
-    // keep what we had
+    // A failed read says nothing about the token: keep what we had, or say that it could not be checked.
+    return hit ?? { at: 0, value: null, notToken: null, failed: true };
   }
   const entry = { at: Date.now(), value, notToken };
   mainnetCache.set(key, entry);
@@ -166,14 +171,21 @@ async function mainnetToken(token) {
 
 // The live mainnet price, for display only (settlement uses the relayed rounds). Cached for a minute.
 const liveCache = new Map();
+const unpriced = new Map(); // lowercase token -> why the relay will not price it
 async function livePrice(token) {
   const hit = liveCache.get(lc(token));
   if (hit && Date.now() - hit.at < 60_000) return hit.price;
   try {
     const price = wei(await mainnetPrice(token));
     liveCache.set(lc(token), { at: Date.now(), price });
+    unpriced.delete(lc(token));
     return price;
-  } catch {
+  } catch (e) {
+    if (e instanceof Unpriced) {
+      unpriced.set(lc(token), e.message);
+      liveCache.set(lc(token), { at: Date.now(), price: null });
+      return null;
+    }
     return hit?.price ?? null;
   }
 }
@@ -224,7 +236,8 @@ async function refreshTokens() {
     t.price = t.livePrice ?? t.relayedPrice ?? null;
   });
   await eachLimited(list, 5, async (t) => {
-    const m = (await mainnetToken(t.token)).value;
+    const { value: m, failed } = await mainnetToken(t.token);
+    if (failed) return; // unknown for now, asked again in the next round
     t.fourMeme = !!m;
     if (m)
       Object.assign(t, {
@@ -753,7 +766,7 @@ function queryCallers(p) {
 
 function tokenList(p) {
   const q = (p.get('q') || '').trim().toLowerCase();
-  let list = [...idx.tokens.values()].filter((t) => t.fourMeme);
+  let list = [...idx.tokens.values()].filter((t) => t.fourMeme && !unpriced.has(lc(t.token)));
   if (q)
     list = list.filter(
       (t) =>
@@ -1002,6 +1015,11 @@ async function handle(req, res) {
       // Any address: says whether the relay will price it (a Four.meme token on mainnet) and its live price.
       const token = m[1].toLowerCase(); // any letter case; viem rejects a mixed-case address with a wrong checksum
       const found = process.env.DEMO_FAKE ? { value: null, notToken: null } : await mainnetToken(token);
+      if (found.failed)
+        return sendJson(req, res, 503, {
+          ...base,
+          error: 'Could not check this address on BNB Chain mainnet right now. Try again in a moment.',
+        });
       const price = found.value ? await livePrice(token) : null;
       return sendJson(req, res, 200, {
         ...base,
@@ -1009,6 +1027,7 @@ async function handle(req, res) {
         fourMeme: found.value,
         notToken: found.notToken,
         price,
+        unpriced: unpriced.get(token) ?? null,
         openCalls: idx.tokens.get(lc(m[1]))?.openCalls || 0,
       });
     }

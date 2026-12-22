@@ -3,26 +3,26 @@
 // one whole token, as an 18-decimal integer.
 // Two kinds of Four.meme token: classic ones (launched through TokenManager2, known to Four.meme's Helper3) and
 // OpenFour ones (launched through OpenFour Core; Helper3 does not know them). Both are read from Four.meme's own
-// contracts: Helper3 for classic tokens, OpenFour Tools for OpenFour tokens on their curve, and the deepest
-// PancakeSwap V2/V3 pool once a token has left its curve.
+// contracts: Helper3 for classic tokens, OpenFour Tools for OpenFour tokens on their curve, and the PancakeSwap V2 pair
+// that Four.meme moves the liquidity to once a token has left its curve.
 import { parseAbi } from "viem"
 
 export const HELPER3 = "0xF251F83e40a78868FcfA3FA4599Dad6494E46034"
 const WBNB = "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c"
 const PANCAKE_V2_FACTORY = "0xcA143Ce32Fe78f1f7019d7d551a6402fC5350c73"
-const PANCAKE_V3_FACTORY = "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865"
 export const ZERO = "0x0000000000000000000000000000000000000000"
+const DEAD = "0x000000000000000000000000000000000000dEaD"
+/** A Four.meme token that will not get a price: its liquidity is not where it can be read safely. */
+export class Unpriced extends Error {}
 export const helperAbi = parseAbi([
   "function getTokenInfo(address token) view returns (uint256 version, address tokenManager, address quote, uint256 lastPrice, uint256 tradingFeeRate, uint256 minTradingFee, uint256 launchTime, uint256 offers, uint256 maxOffers, uint256 funds, uint256 maxFunds, bool liquidityAdded)"
 ])
 export const erc20 = parseAbi(["function symbol() view returns (string)", "function name() view returns (string)", "function decimals() view returns (uint8)", "function balanceOf(address) view returns (uint256)"])
 const v2Factory = parseAbi(["function getPair(address, address) view returns (address)"])
 const v2Pair = parseAbi(["function getReserves() view returns (uint112, uint112, uint32)", "function token0() view returns (address)"])
-const v3Factory = parseAbi(["function getPool(address, address, uint24) view returns (address)"])
-const v3Pool = parseAbi(["function slot0() view returns (uint160 sqrtPriceX96, int24, uint16, uint16, uint16, uint32, bool)", "function token0() view returns (address)"])
 
-/** Four.meme's helper returns version 0 and no price for tokens it did not launch (including OpenFour tokens). */
-export const isFourMeme = (info) => info[0] > 0n && info[3] > 0n
+/** Four.meme's helper returns version 0 for tokens it did not launch (including OpenFour tokens). */
+export const isFourMeme = (info) => info[0] > 0n
 
 // OpenFour: the registry names the current Core and Tools contracts (docs: github.com/four-meme-community/openfour-docs).
 export const OPENFOUR_REGISTRY = "0x912CEf0C3aE9Ab6eB3Ec87cab69371cFb317Ab94"
@@ -30,6 +30,7 @@ const registryAbi = parseAbi(["function openFourCore() view returns (address)", 
 export const openFourCoreAbi = parseAbi([
   "function tokens(address) view returns (uint32 version, address creator, uint256 presetId, address token, string name, string symbol, uint256 maxSupply, uint256 saleAmount, uint256 raiseAmount, address quoteAsset, address vault, address curveModule, address tradeModule, address migrateModule, address tokenModule, address customData, uint256 createBlock, bool exists, bool paused, bool antiSniperEnabled)"
 ])
+const moduleAbi = parseAbi(["function descriptor() view returns (bytes8 tagId, string tag, string version)"])
 const vaultAbi = parseAbi(["function phase() view returns (uint8)"])
 const toolsAbi = parseAbi([
   "function getCurveLiquiditySnapshot(address) view returns ((bool available, uint256 initialQuoteLiquidity, uint256 initialTokenLiquidity, uint256 currentQuoteLiquidity, uint256 currentTokenLiquidity, uint256 remainingForSale, uint256 totalRaised, uint256 lastPrice))"
@@ -48,69 +49,49 @@ async function openFour(mainnet) {
 
 /**
  * What kind of token this is on mainnet: { kind: "classic", info } for a Four.meme TokenManager2 token,
- * { kind: "openfour", cfg, phase } for an OpenFour token, or { kind: null } for anything else.
+ * { kind: "openfour", cfg, phase } for an OpenFour token, or { kind: null } for anything else. Null is an answer from
+ * Four.meme's contracts; a failed read throws, so a node's error is never taken for "not a Four.meme token".
  */
 export async function launchKind(mainnet, token, blockNumber) {
   const info = await mainnet.readContract({ address: HELPER3, abi: helperAbi, functionName: "getTokenInfo", args: [token], blockNumber })
   if (isFourMeme(info)) return { kind: "classic", info }
   const { core } = await openFour(mainnet)
-  const cfg = await mainnet.readContract({ address: core, abi: openFourCoreAbi, functionName: "tokens", args: [token], blockNumber }).catch(() => null)
-  if (!cfg || !cfg[17]) return { kind: null }
+  const cfg = await mainnet.readContract({ address: core, abi: openFourCoreAbi, functionName: "tokens", args: [token], blockNumber })
+  if (!cfg[17]) return { kind: null }
   const phase = Number(await mainnet.readContract({ address: cfg[10], abi: vaultAbi, functionName: "phase", blockNumber }))
   return { kind: "openfour", cfg, phase }
 }
 
 /**
  * @param mainnet viem public client on BNB Chain mainnet
- * @param pools   Map-like cache (get/set) of the chosen PancakeSwap pool per token, kept by the caller
  */
-export function priceReader(mainnet, pools = new Map()) {
+export function priceReader(mainnet) {
   const decimals = new Map()
   async function decimalsOf(token) {
     if (!decimals.has(token)) decimals.set(token, Number(await mainnet.readContract({ address: token, abi: erc20, functionName: "decimals" })))
     return decimals.get(token)
   }
 
-  // The deepest PancakeSwap pool of the token against its quote, once it has left the bonding curve.
-  async function deepestPool(token, quote, blockNumber) {
-    const key = token.toLowerCase()
-    if (pools.get(key)) return pools.get(key)
-    const candidates = []
+  // The price once a token has left its curve: the PancakeSwap V2 pair Four.meme moved its liquidity to. There is one V2
+  // pair per token and quote, and its two sides always face each other at its price. Other pools (V3, V4) are not looked
+  // at: their liquidity can be parked where it is never traded, which makes a pool with a made-up price look deep.
+  // Four.meme burns the liquidity it adds, about sqrt(quote raised x tokens left for the pool). A pair with less than a
+  // tenth of that burned is not the one Four.meme filled (some early tokens went elsewhere), and may be next to empty.
+  // Burned liquidity never comes back, so nobody can push a good pair below the bar.
+  async function pairPrice(token, quote, migrated, blockNumber) {
     const pair = await mainnet.readContract({ address: PANCAKE_V2_FACTORY, abi: v2Factory, functionName: "getPair", args: [token, quote], blockNumber })
-    if (pair !== ZERO) candidates.push({ kind: "v2", address: pair })
-    for (const fee of [100, 500, 2500, 10000]) {
-      const pool = await mainnet.readContract({ address: PANCAKE_V3_FACTORY, abi: v3Factory, functionName: "getPool", args: [token, quote, fee], blockNumber })
-      if (pool !== ZERO) candidates.push({ kind: "v3", address: pool })
-    }
-    let best = null
-    for (const p of candidates) {
-      const depth = await mainnet.readContract({ address: quote, abi: erc20, functionName: "balanceOf", args: [p.address], blockNumber })
-      if (!best || depth > best.depth) best = { ...p, depth }
-    }
-    if (!best) return null
-    pools.set(key, { kind: best.kind, address: best.address })
-    return pools.get(key)
-  }
-
-  async function poolPrice(token, quote, blockNumber) {
-    const pool = await deepestPool(token, quote, blockNumber)
-    if (!pool) throw new Error("left its curve but no PancakeSwap V2/V3 pool found")
-    const [td, qd] = [await decimalsOf(token), await decimalsOf(quote)]
-    if (pool.kind === "v2") {
-      const [r0, r1] = await mainnet.readContract({ address: pool.address, abi: v2Pair, functionName: "getReserves", blockNumber })
-      const t0 = await mainnet.readContract({ address: pool.address, abi: v2Pair, functionName: "token0", blockNumber })
-      const [rt, rq] = t0.toLowerCase() === token.toLowerCase() ? [r0, r1] : [r1, r0]
-      return (rq * 10n ** BigInt(18 + td - qd)) / rt
-    }
-    const [slot0, t0] = await Promise.all([
-      mainnet.readContract({ address: pool.address, abi: v3Pool, functionName: "slot0", blockNumber }),
-      mainnet.readContract({ address: pool.address, abi: v3Pool, functionName: "token0", blockNumber })
+    if (pair === ZERO) throw new Unpriced("Four.meme's PancakeSwap V2 pair does not exist")
+    const burned = (await Promise.all([ZERO, DEAD].map((a) => mainnet.readContract({ address: pair, abi: erc20, functionName: "balanceOf", args: [a], blockNumber })))).reduce((x, y) => x + y)
+    if (burned === 0n || burned * burned * 100n < migrated.raised * migrated.tokens) throw new Unpriced("its PancakeSwap V2 pair does not hold Four.meme's burned liquidity")
+    const [[r0, r1], t0, td, qd] = await Promise.all([
+      mainnet.readContract({ address: pair, abi: v2Pair, functionName: "getReserves", blockNumber }),
+      mainnet.readContract({ address: pair, abi: v2Pair, functionName: "token0", blockNumber }),
+      decimalsOf(token),
+      decimalsOf(quote)
     ])
-    const sq = slot0[0]
-    const Q192 = 2n ** 192n
-    // sqrtPriceX96^2 / 2^192 = token1 per token0 (raw units).
-    if (t0.toLowerCase() === token.toLowerCase()) return (sq * sq * 10n ** BigInt(18 + td - qd)) / Q192
-    return (Q192 * 10n ** BigInt(18 + td - qd)) / (sq * sq)
+    const [rt, rq] = t0.toLowerCase() === token.toLowerCase() ? [r0, r1] : [r1, r0]
+    if (rt === 0n || rq === 0n) throw new Error("its PancakeSwap V2 pair is empty")
+    return (rq * 10n ** BigInt(18 + td - qd)) / rt
   }
 
   return async function mainnetPrice(token, blockNumber) {
@@ -126,7 +107,13 @@ export function priceReader(mainnet, pools = new Map()) {
         // Already quote per whole token with 18 decimals (checked: equals currentQuoteLiquidity / currentTokenLiquidity).
         return snap.lastPrice
       }
-      if (phase === OPENFOUR_PHASE.MIGRATED) return poolPrice(token, cfg[9], blockNumber)
+      if (phase === OPENFOUR_PHASE.MIGRATED) {
+        // The migrate module names where the liquidity went (tags: openfour-docs, integration guide, section 11). For any
+        // other place than PancakeSwap V2, a V2 pair would be somebody else's.
+        const [, tag] = await mainnet.readContract({ address: cfg[13], abi: moduleAbi, functionName: "descriptor", blockNumber })
+        if (!/^module\.migrate\.(\w+_)?pcs_v2$/.test(tag)) throw new Unpriced(`it moved to ${tag}, not to PancakeSwap V2`)
+        return pairPrice(token, cfg[9] === ZERO ? WBNB : cfg[9], { raised: cfg[8], tokens: cfg[6] - cfg[7] }, blockNumber)
+      }
       throw new Error(`OpenFour token not tradable (phase ${phase})`)
     }
     if (launch.kind !== "classic") throw new Error("not a Four.meme token")
@@ -135,8 +122,9 @@ export function priceReader(mainnet, pools = new Map()) {
     if (!info[11]) {
       // Still on the bonding curve: lastPrice is quote per token, scaled to the quote's decimals.
       const qd = info[2] === ZERO ? 18 : await decimalsOf(quote)
+      if (info[3] === 0n) throw new Error("no price on the curve yet")
       return (info[3] * 10n ** 18n) / 10n ** BigInt(qd)
     }
-    return poolPrice(token, quote, blockNumber)
+    return pairPrice(token, quote, { raised: info[10], tokens: info[8] / 4n }, blockNumber) // 80% sold, 20% to the pool
   }
 }

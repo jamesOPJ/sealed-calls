@@ -954,6 +954,8 @@ async function searchTokens() {
         html = `<div class="msg bad">This is a wallet address, not a token. On four.meme, open the token's page and copy its contract address (CA), or the address after <code>four.meme/token/</code> in the page's link.</div>`;
       else if (!d.fourMeme)
         html = `<div class="msg bad">This contract is not a Four.meme token on BNB Chain mainnet (classic or OpenFour), so the price relay will not price it.</div>`;
+      else if (d.unpriced)
+        html = `<div class="msg bad">${esc(d.fourMeme.symbol)} has left Four.meme's curve and cannot be priced safely: ${esc(d.unpriced)}. A call on it would be void, so pick another token.</div>`;
       else {
         pasted = {
           token: getAddress(q.toLowerCase()),
