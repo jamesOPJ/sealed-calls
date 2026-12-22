@@ -26,13 +26,13 @@ yarn.lock
 
 # Sealed Calls
 !ignition/deployments/
-scripts/keeper-state*.json
+scripts/keeper-state*.json*
 scripts/live-call-*.json
 spike/
 web/e2e/out/
 web/dist-next/
 web-old/
-scripts/relay-state*.json
+scripts/relay-state*.json*
 
 # test-wallet faucet records (server)
-web/faucet-state.json
+web/faucet-state.json*

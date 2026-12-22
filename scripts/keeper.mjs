@@ -2,9 +2,9 @@
 // settle (after expiry, with the first price round after posting and the first after expiry), finalize (with the
 // KMS-signed public decryption of the result and of the call, which publishes the call), voidWithoutPrice, reveal for
 // a void call, and refund for every buyer of a wrong or void call.
-import { readFileSync, writeFileSync, existsSync } from "node:fs"
 import { parseAbiItem } from "viem"
-import { MARKET, PRICEBOOK, marketAbi, priceBookAbi, publicClient, walletFor, accountFor, getFhevm, send } from "./lib.mjs"
+import { MARKET, PRICEBOOK, marketAbi, priceBookAbi, publicClient, walletFor, accountFor, decryptPublic, send } from "./lib.mjs"
+import { loadState, saveState } from "./state.mjs"
 
 const START_BLOCK = BigInt(process.env.START_BLOCK || 0)
 const LOG_CHUNK = 5000n
@@ -20,8 +20,10 @@ const keeper = accountFor("KEEPER")
 const wallet = walletFor(keeper)
 const log = (...a) => console.log(new Date().toISOString(), ...a)
 
-const state = existsSync(STATE) ? JSON.parse(readFileSync(STATE)) : { cursor: String(START_BLOCK), buyers: {} }
-const save = () => writeFileSync(STATE, JSON.stringify({ ...state, done: [...done] }, null, 1))
+// Only a cache of the chain: without a usable file, purchases are read again from START_BLOCK.
+const usable = (s) => /^\d+$/.test(s.cursor) && s.buyers && Object.values(s.buyers).every(Array.isArray) && (s.done === undefined || Array.isArray(s.done))
+const state = loadState(STATE, usable) ?? { cursor: String(START_BLOCK), buyers: {} }
+const save = () => saveState(STATE, { ...state, done: [...done] })
 
 // ---------------------------------------------------------------- price rounds, cached per token
 
@@ -113,6 +115,40 @@ async function findMissingBuyers(calls) {
   log(left.length ? `still unknown buyers on calls ${left.join(", ")}` : "all buyers found")
 }
 
+const brief = (e) =>
+  String(e.shortMessage || e.message)
+    .split("\n")[0]
+    .slice(0, 200)
+
+// Finalizes settled calls and publishes void ones. Both wait for the KMS, so this runs after the settlements and refunds
+// of a round, with the decryptions side by side: one that never answers costs a round 90 seconds and delays nobody's
+// refund. Calls that failed before go behind the others.
+const MAX_DECRYPTS = 8
+const decryptFailures = new Map() // id -> times
+async function publish(calls) {
+  const failures = (id) => decryptFailures.get(id) ?? 0
+  const turn = calls.sort(([a], [b]) => failures(a) - failures(b)).slice(0, MAX_DECRYPTS)
+  const results = await Promise.allSettled(turn.map(([, c]) => decryptPublic(Status[c.status] === "Void" ? [c.up, c.moveBps] : [c.right, c.up, c.moveBps])))
+  for (const [k, [id, c]] of turn.entries()) {
+    const status = Status[c.status]
+    try {
+      if (results[k].status === "rejected") throw results[k].reason
+      const res = results[k].value
+      const args = [id, res.checkSignaturesArgs.abiEncodedCleartexts, res.checkSignaturesArgs.decryptionProof]
+      if (status === "Void") log(id, "reveal", (await send(wallet, { address: MARKET, abi: marketAbi, functionName: "reveal", args })).hash)
+      else {
+        const r = await send(wallet, { address: MARKET, abi: marketAbi, functionName: "finalize", args })
+        const [right, up, move] = res.clearValues.map((v) => v.value)
+        log(id, "finalize", right ? "RIGHT" : "WRONG", `call was ${up ? "up" : "down"} ${Number(move) / 100}%`, r.hash, "gas", r.gasUsed)
+      }
+      decryptFailures.delete(id)
+    } catch (e) {
+      decryptFailures.set(id, failures(id) + 1)
+      log(id, status, "error:", brief(e))
+    }
+  }
+}
+
 const done = new Set(state.done ?? []) // calls with nothing left to do: settled, published and refunded
 
 async function tick() {
@@ -127,6 +163,7 @@ async function tick() {
     const res = await publicClient.multicall({ contracts: batch.map((id) => ({ address: MARKET, abi: marketAbi, functionName: "getCall", args: [id] })), allowFailure: false })
     batch.forEach((id, j) => calls.push([id, res[j]]))
   }
+  const toDecrypt = []
   const short = [] // finished calls with fewer known buyers than the contract counted
   for (const [id, c] of calls) {
     const status = Status[c.status]
@@ -141,19 +178,11 @@ async function tick() {
         const r = await send(wallet, { address: MARKET, abi: marketAbi, functionName: "settle", args: [id, entryRound, exitRound] })
         log(id, "settle", r.hash, "gas", r.gasUsed)
       } else if (status === "Settling") {
-        const res = await getFhevm().decryptPublicValuesWithSignatures({ encryptedValues: [c.right, c.up, c.moveBps] })
-        const a = res.checkSignaturesArgs
-        const r = await send(wallet, { address: MARKET, abi: marketAbi, functionName: "finalize", args: [id, a.abiEncodedCleartexts, a.decryptionProof] })
-        const [right, up, move] = res.clearValues.map((v) => v.value)
-        log(id, "finalize", right ? "RIGHT" : "WRONG", `call was ${up ? "up" : "down"} ${Number(move) / 100}%`, r.hash, "gas", r.gasUsed)
+        toDecrypt.push([id, c])
       } else if (status === "Right") {
         done.add(Number(id))
       } else if (status === "Wrong" || status === "Void") {
-        if (status === "Void" && !c.revealed) {
-          const res = await getFhevm().decryptPublicValuesWithSignatures({ encryptedValues: [c.up, c.moveBps] })
-          const a = res.checkSignaturesArgs
-          log(id, "reveal", (await send(wallet, { address: MARKET, abi: marketAbi, functionName: "reveal", args: [id, a.abiEncodedCleartexts, a.decryptionProof] })).hash)
-        }
+        if (status === "Void" && !c.revealed) toDecrypt.push([id, c])
         let pending = 0
         for (const buyer of state.buyers[String(id)] ?? []) {
           const refunded = await publicClient.readContract({ address: MARKET, abi: marketAbi, functionName: "refunded", args: [id, buyer] })
@@ -168,9 +197,10 @@ async function tick() {
         else if (!pending && (status === "Wrong" || c.revealed)) done.add(Number(id))
       }
     } catch (e) {
-      log(id, status, "error:", String(e.shortMessage || e.message).split("\n")[0].slice(0, 200))
+      log(id, status, "error:", brief(e))
     }
   }
+  await publish(toDecrypt)
   if (short.length) await findMissingBuyers(short)
 }
 
@@ -180,7 +210,7 @@ do {
   try {
     await tick()
   } catch (e) {
-    log("tick error:", String(e.shortMessage || e.message).split("\n")[0].slice(0, 200))
+    log("tick error:", brief(e))
   }
   if (!once) await new Promise((r) => setTimeout(r, INTERVAL_MS))
 } while (!once)

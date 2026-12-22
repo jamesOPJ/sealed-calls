@@ -7,16 +7,19 @@
 // - there is no list of tokens: any token address can be called. The relay prices it only if it is a Four.meme token
 //   on mainnet (classic, or launched through OpenFour). A token it never prices gets no rounds, and the contract voids
 //   and refunds its calls after 2 hours.
-import { readFileSync, writeFileSync, existsSync } from "node:fs"
 import { BaseError, createPublicClient, http } from "viem"
 import { bsc } from "viem/chains"
 import { MARKET, PRICEBOOK, marketAbi, priceBookAbi, publicClient, walletFor, accountFor, send } from "./lib.mjs"
+import { loadState, saveState } from "./state.mjs"
 import { priceReader, launchKind } from "./fourmeme-price.mjs"
 
 const MAINNET_RPC = process.env.MAINNET_RPC || "https://bsc-rpc.publicnode.com"
 const LOOP_MS = Number(process.env.RELAY_LOOP_MS || 15_000)
 const MAX_TOKENS_PER_PUSH = Number(process.env.MAX_TOKENS_PER_PUSH || 40)
 const MAX_ROUND_DELAY = 7200n
+// A push not mined by then is replaced (same nonce, higher fee) with prices read again, not with the old ones.
+const PUSH_TIMEOUT_MS = Number(process.env.PUSH_TIMEOUT_MS || 45_000)
+const PUSH_MAX_FEE = 10_000_000_000n // 10 gwei; at the top a stuck push can no longer be replaced by a fresh price
 // One relay can serve several markets that share the price book (an older deployment finishing its calls).
 const MARKETS = (process.env.RELAY_MARKETS || MARKET).split(",").map((a) => a.trim()).filter(Boolean)
 const STATE = new URL(`./relay-state-${PRICEBOOK.toLowerCase()}.json`, import.meta.url)
@@ -29,16 +32,11 @@ const log = (...a) => console.log(new Date().toISOString(), ...a)
 const short = (e) => String(e.shortMessage || e.message).split("\n")[0].slice(0, 160)
 
 // Only a cache: an unreadable file is started over.
-let state = {}
-try {
-  if (existsSync(STATE)) state = JSON.parse(readFileSync(STATE)) ?? {}
-} catch (e) {
-  log("state file unreadable, starting over:", short(e))
-}
+const state = loadState(STATE, (s) => !Array.isArray(s)) ?? {}
 state.rejected ??= {} // token -> { reason, at }: addresses that are not Four.meme tokens, skipped for REJECT_TTL
 const REJECT_TTL = 6 * 3600 * 1000 // looked at again after this, in case Four.meme starts knowing them (as OpenFour did)
 for (const [t, r] of Object.entries(state.rejected)) if (typeof r !== "object" || Date.now() - r.at > REJECT_TTL) delete state.rejected[t]
-const save = () => writeFileSync(STATE, JSON.stringify(state, null, 1))
+const save = () => saveState(STATE, state)
 const mainnetPrice = priceReader(mainnet)
 
 // A token needs a round when one of its unsettled calls has no round after its posting yet (its start price), or has
@@ -112,7 +110,7 @@ async function pushDue() {
     const tokens = batch.map((d) => d.token).filter((_, i) => prices[i] !== null)
     if (!tokens.length) continue
     try {
-      const r = await send(wallet, { address: PRICEBOOK, abi: priceBookAbi, functionName: "push", args: [tokens, prices.filter((p) => p !== null), block] })
+      const r = await send(wallet, { address: PRICEBOOK, abi: priceBookAbi, functionName: "push", args: [tokens, prices.filter((p) => p !== null), block] }, { timeout: PUSH_TIMEOUT_MS, rebid: false, step: 25n, maxFee: PUSH_MAX_FEE })
       for (const t of tokens) failures.delete(t)
       log("pushed", tokens.length, "token(s) at mainnet block", String(block), r.hash, "gas", r.gasUsed)
     } catch (e) {

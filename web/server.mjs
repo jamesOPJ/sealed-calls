@@ -4,7 +4,7 @@
 // records computed from the calls, and a per-token cache of relayed price rounds from the PriceBook.
 // MARKET_ADDRESS and PRICEBOOK_ADDRESS pick the contracts; START_BLOCK is their deployment block.
 import { createServer } from 'node:http';
-import { readFileSync, writeFileSync, existsSync, statSync } from 'node:fs';
+import { readFileSync, readdirSync, existsSync, statSync } from 'node:fs';
 import { extname, join, normalize } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import {
@@ -22,6 +22,7 @@ import { privateKeyToAccount } from 'viem/accounts';
 import { bsc, bscTestnet } from 'viem/chains';
 import { RPC, MAINNET_RPC, STATUS } from './src/config.js';
 import { priceReader, launchKind, OPENFOUR_PHASE, Unpriced } from '../scripts/fourmeme-price.mjs';
+import { loadState, saveState } from '../scripts/state.mjs';
 import { callMeta, callImage, siteImage, html } from './og.mjs';
 
 const PORT = Number(process.env.PORT || 5058);
@@ -893,7 +894,16 @@ if (process.env.FAUCET_KEY_FILE) {
     .replace(/^["']|["']$/g, '');
   faucetAccount = privateKeyToAccount(k.startsWith('0x') ? k : '0x' + k);
 }
-const faucet = existsSync(FAUCET_STATE) ? JSON.parse(readFileSync(FAUCET_STATE)) : { funded: {}, log: [] };
+const faucet = loadState(FAUCET_STATE, (s) => s.funded && typeof s.funded === 'object' && Array.isArray(s.log)) ?? {
+  funded: {},
+  log: [],
+};
+// Without the list of who was funded, the limits are gone too: only the faucet stops, the site runs on. It stays off,
+// also after a restart, until the unreadable file kept by loadState is repaired or removed.
+if (readdirSync(new URL('.', import.meta.url)).some((f) => f.startsWith('faucet-state.json.bad-'))) {
+  faucetAccount = null;
+  console.error('faucet off: its state file was unreadable, see web/faucet-state.json.bad-*');
+}
 let faucetQueue = Promise.resolve();
 // The request is signed by the test wallet itself, so nobody can have someone else's address funded or tagged "trial".
 const faucetMessage = (address) => `Sealed Calls test wallet ${address.toLowerCase()}`;
@@ -926,7 +936,7 @@ async function drip(address, signature, ip) {
     });
     faucet.funded[lc(to)] = Date.now();
     faucet.log.push([Date.now(), ip]);
-    writeFileSync(FAUCET_STATE, JSON.stringify(faucet));
+    saveState(FAUCET_STATE, faucet);
     return [200, null, hash];
   });
   faucetQueue = run.catch(() => {});
