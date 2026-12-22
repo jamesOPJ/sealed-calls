@@ -59,7 +59,7 @@ What is new is the combination: the contract judges a call nobody can read and t
    - No price within 2 hours of posting or of the end: the call is void, everyone is refunded, it does not count, and it is published too.
    - Payments are pushed with a gas cap. A contract that rejects BNB cannot block settlement or anyone else's refund: its payment waits in `owed` for `withdraw()`.
 
-A keeper (`scripts/keeper.mjs`) settles, finalizes and refunds; it only calls public functions, so anyone can run one.
+A keeper (`scripts/keeper.mjs`) settles, finalizes and refunds; it only calls public functions, so anyone can run one. It checks its list of buyers against the contract's count before it considers a call finished. A buyer does not depend on it: a call that was wrong or void shows its buyer a _Get my refund now_ button until the refund has been sent.
 
 **Sharing.** Every call has its own link (`/c/<id>`), offered right after posting and on every card. The link preview in Telegram, X or LINE shows the token, the caller's record, the price and the end time, with the direction and target marked sealed; after settlement it shows the published call and the result.
 
@@ -147,6 +147,7 @@ The home page replays two settled calls (#4 and #5, demo wallets) and lets a vis
 - **Moving the end price.** A call is judged on one mainnet price, read about 15 seconds after its public end time. On a thin token, a caller or a buyer can buy or sell at that moment to push the price across the target. On a bonding curve, buying and selling back costs little more than Four.meme's trading fee each way, so this is cheap on small tokens. We treat it as trading, not as something the contract can tell apart, and say so here; buyers should weigh a token's liquidity. Judging on an average over several mainnet blocks is in _Next milestone_.
 - **Several addresses per caller.** Anyone can open new addresses to restart a record; each call still costs the posting fee and every call in a record counts, so a long record is expensive to fake.
 - **Buying your own call** from another wallet shows a buyer but earns nothing: if it is right, 10% of the price goes to the platform; if it is wrong, the bond is burned.
+- **Buying at the last minute to burn a bond.** Buying stays open until the call ends. Someone who sees that a call is about to be wrong and has no buyers can buy it in the last minutes: they get the price back, and the caller's bond is burned instead of returned. It costs them only gas and earns them nothing. Closing sales shortly before the end is in _Next milestone_.
 - **A stuck call.** If Zama's key holders never return the public decryption, a call stays in "Settling" and its refunds and bond stay locked; there is no timeout yet (see _Next milestone_).
 
 ## Why FHE and not commit-reveal
@@ -194,8 +195,9 @@ After unlocking an up call on a classic Four.meme token still on its bonding cur
 
 1. A timeout out of "Settling": if Zama's public decryption has not arrived after a few days, anyone can void the call and everyone is refunded.
 2. Judge on an average of several mainnet blocks around the end, so one block cannot decide a call.
-3. Two or more relayers, median price.
-4. A launch mechanism for OpenFour Hub: a token's creator can post sealed calls at launch that unlock on purchase, so early buyers pay for the creator's own plan and get refunded if it misses.
+3. Stop selling a call shortly before its end, so nobody can burn a bond by buying a call that is already lost.
+4. Two or more relayers, median price.
+5. A launch mechanism for OpenFour Hub: a token's creator can post sealed calls at launch that unlock on purchase, so early buyers pay for the creator's own plan and get refunded if it misses.
 
 ## Run it
 

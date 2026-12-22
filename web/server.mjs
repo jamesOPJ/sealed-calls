@@ -7,7 +7,17 @@ import { createServer } from 'node:http';
 import { readFileSync, writeFileSync, existsSync, statSync } from 'node:fs';
 import { extname, join, normalize } from 'node:path';
 import { gzipSync } from 'node:zlib';
-import { createPublicClient, createWalletClient, http, parseAbi, parseAbiItem, parseEther, isAddress, getAddress, verifyMessage } from 'viem';
+import {
+  createPublicClient,
+  createWalletClient,
+  http,
+  parseAbi,
+  parseAbiItem,
+  parseEther,
+  isAddress,
+  getAddress,
+  verifyMessage,
+} from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { bsc, bscTestnet } from 'viem/chains';
 import { RPC, MAINNET_RPC, STATUS } from './src/config.js';
@@ -284,15 +294,25 @@ async function refreshCalls() {
   }
 }
 
+// Every round reads the last few minutes again: a node that lags behind the head answers "no events" for blocks it has
+// not seen yet, and those events would otherwise be skipped for good.
+const OVERLAP = 500n;
+const overlapFrom = (cursor) => (cursor - OVERLAP > START_BLOCK ? cursor - OVERLAP : START_BLOCK);
+const seenLogs = new Set(); // `${tx}:${logIndex}`
+const firstSight = (l) => {
+  const key = `${l.transactionHash}:${l.logIndex}`;
+  return !seenLogs.has(key) && !!seenLogs.add(key);
+};
 async function refreshEvents() {
   const head = await client.getBlockNumber();
-  while (idx.cursor <= head) {
-    const to = idx.cursor + 4999n > head ? head : idx.cursor + 4999n;
-    const [b, r, n, p, st, rs] = await Promise.all(
-      Object.values(EVENTS).map((event) =>
-        client.getLogs({ address: MARKET, event, fromBlock: idx.cursor, toBlock: to }),
-      ),
-    );
+  let from = overlapFrom(idx.cursor);
+  while (from <= head) {
+    const to = from + 4999n > head ? head : from + 4999n;
+    const [b, r, n, p, st, rs] = (
+      await Promise.all(
+        Object.values(EVENTS).map((event) => client.getLogs({ address: MARKET, event, fromBlock: from, toBlock: to })),
+      )
+    ).map((logs) => logs.filter(firstSight));
     const note = (l, kind, extra = {}) => {
       const id = Number(l.args.id);
       if (!idx.txs.has(id)) idx.txs.set(id, []);
@@ -312,7 +332,8 @@ async function refreshEvents() {
     for (const l of st) note(l, 'settled');
     for (const l of rs) note(l, 'resolved', { status: STATUS[Number(l.args.status)] });
     for (const list of idx.txs.values()) list.sort((x, y) => x.block - y.block);
-    idx.cursor = to + 1n;
+    from = to + 1n;
+    if (from > idx.cursor) idx.cursor = from;
   }
 }
 
@@ -322,16 +343,15 @@ async function refreshEvents() {
 async function refreshAccess(head) {
   const mine = new Set();
   for (const c of idx.calls.values()) for (const h of [c.handles.up, c.handles.moveBps]) mine.add(lc(h));
-  while (idx.aclCursor <= head) {
-    const to = idx.aclCursor + 4999n > head ? head : idx.aclCursor + 4999n;
+  let from = overlapFrom(idx.aclCursor);
+  while (from <= head) {
+    const to = from + 4999n > head ? head : from + 4999n;
     const [allowed, publicly, delegated] = await Promise.all(
-      Object.values(ACL_EVENTS).map((event) =>
-        client.getLogs({ address: ACL, event, fromBlock: idx.aclCursor, toBlock: to }),
-      ),
+      Object.values(ACL_EVENTS).map((event) => client.getLogs({ address: ACL, event, fromBlock: from, toBlock: to })),
     );
     for (const l of allowed) {
       const h = lc(l.args.handle);
-      if (!mine.has(h)) continue;
+      if (!mine.has(h) || !firstSight(l)) continue;
       if (!idx.access.has(h)) idx.access.set(h, []);
       idx.access
         .get(h)
@@ -342,7 +362,7 @@ async function refreshAccess(head) {
         if (mine.has(lc(h)) && !idx.publicAt.has(lc(h)))
           idx.publicAt.set(lc(h), { tx: l.transactionHash, block: Number(l.blockNumber) });
     for (const l of delegated) {
-      if (lc(l.args.contractAddress) !== lc(MARKET)) continue;
+      if (lc(l.args.contractAddress) !== lc(MARKET) || !firstSight(l)) continue;
       idx.delegations.push({
         delegator: l.args.delegator,
         delegate: l.args.delegate,
@@ -351,7 +371,8 @@ async function refreshAccess(head) {
         block: Number(l.blockNumber),
       });
     }
-    idx.aclCursor = to + 1n;
+    from = to + 1n;
+    if (from > idx.aclCursor) idx.aclCursor = from;
   }
 }
 
@@ -362,26 +383,31 @@ async function pushesFor(token) {
   const key = lc(token);
   const entry = pushedCache.get(key) ?? { cursor: START_BLOCK, logs: [] };
   const head = await client.getBlockNumber();
-  while (entry.cursor <= head) {
-    const to = entry.cursor + 4999n > head ? head : entry.cursor + 4999n;
+  let from = overlapFrom(entry.cursor);
+  while (from <= head) {
+    const to = from + 4999n > head ? head : from + 4999n;
     const logs = await client.getLogs({
       address: PRICEBOOK,
       event: pushedEvent,
       args: { token },
-      fromBlock: entry.cursor,
+      fromBlock: from,
       toBlock: to,
     });
-    entry.logs.push(
-      ...logs.map((l) => ({
-        round: Number(l.args.roundId),
+    for (const l of logs) {
+      const round = Number(l.args.roundId);
+      if (entry.logs.some((x) => x.round === round)) continue;
+      entry.logs.push({
+        round,
         answer: l.args.answer,
         sourceBlock: Number(l.args.sourceBlock),
         tx: l.transactionHash,
         block: Number(l.blockNumber),
-      })),
-    );
-    entry.cursor = to + 1n;
+      });
+    }
+    from = to + 1n;
+    if (from > entry.cursor) entry.cursor = from;
   }
+  entry.logs.sort((a, b) => a.round - b.round);
   pushedCache.set(key, entry);
   return entry.logs;
 }
@@ -604,6 +630,12 @@ async function refresh() {
   return refreshing;
 }
 
+// The first index after a start takes a few minutes: requests then get an answer that says so instead of hanging.
+const ready = () => Promise.race([refresh(), new Promise((r) => setTimeout(r, idx.updatedAt ? 20_000 : 1500))]);
+
+// Sort orders come from the query string: only the names listed here count, never inherited ones such as __proto__.
+const pick = (sorts, name, fallback) => (Object.hasOwn(sorts, name ?? '') ? sorts[name] : sorts[fallback]);
+
 // ---------------------------------------------------------------- queries
 
 const callerSummary = (addr) =>
@@ -694,7 +726,7 @@ function queryCalls(p) {
     popular: (a, b) => b.buyers - a.buyers || a.expiry - b.expiry,
     recent: (a, b) => b.expiry - a.expiry,
   };
-  list.sort(sorts[p.get('sort')] || sorts.ending);
+  list.sort(pick(sorts, p.get('sort'), 'ending'));
   const offset = Math.max(0, Number(p.get('offset')) || 0);
   const limit = Math.min(60, Math.max(1, Number(p.get('limit')) || 24));
   return { total: list.length, offset, items: list.slice(offset, offset + limit).map((c) => present(c, viewer)) };
@@ -713,7 +745,7 @@ function queryCallers(p) {
     earned: (a, b) => b.earned - a.earned || byRank(a, b),
     new: (a, b) => b.firstAt - a.firstAt,
   };
-  list = [...list].sort(sorts[p.get('sort')] || sorts.rank);
+  list = [...list].sort(pick(sorts, p.get('sort'), 'rank'));
   const offset = Math.max(0, Number(p.get('offset')) || 0);
   const limit = Math.min(100, Math.max(1, Number(p.get('limit')) || 30));
   return { total: list.length, offset, items: list.slice(offset, offset + limit) };
@@ -768,7 +800,7 @@ const SITE_META = {
 // A call shared seconds after posting may be newer than the index: read the chain once more before answering, so the
 // first link preview (which Telegram and X keep) is the call's and not the site's.
 async function callNow(id) {
-  if (!idx.calls.has(id) && !process.env.DEMO_FAKE) await refresh();
+  if (!idx.calls.has(id) && !process.env.DEMO_FAKE) await ready();
   return idx.calls.get(id);
 }
 
@@ -842,7 +874,10 @@ if (process.env.FAUCET_KEY_FILE) {
   const line = readFileSync(process.env.FAUCET_KEY_FILE, 'utf8')
     .split('\n')
     .find((l) => l.startsWith(name + '='));
-  let k = line.slice(name.length + 1).trim().replace(/^["']|["']$/g, '');
+  let k = line
+    .slice(name.length + 1)
+    .trim()
+    .replace(/^["']|["']$/g, '');
   faucetAccount = privateKeyToAccount(k.startsWith('0x') ? k : '0x' + k);
 }
 const faucet = existsSync(FAUCET_STATE) ? JSON.parse(readFileSync(FAUCET_STATE)) : { funded: {}, log: [] };
@@ -860,15 +895,22 @@ async function drip(address, signature, ip) {
     if (faucet.funded[lc(to)]) return [409, 'This test wallet has had its test BNB already.'];
     const day = Date.now() - 86_400_000;
     faucet.log = faucet.log.filter(([t]) => t > day);
-    if (faucet.log.length >= FAUCET_DAILY) return [429, "Today's test BNB for trial wallets is used up. Try again tomorrow."];
+    if (faucet.log.length >= FAUCET_DAILY)
+      return [429, "Today's test BNB for trial wallets is used up. Try again tomorrow."];
     if (faucet.log.filter(([, who]) => who === ip).length >= FAUCET_PER_IP)
       return [429, 'This network has made enough test wallets today.'];
-    if ((await client.getBalance({ address: to })) >= parseEther('0.003')) return [409, 'This wallet already has test BNB.'];
+    if ((await client.getBalance({ address: to })) >= parseEther('0.003'))
+      return [409, 'This wallet already has test BNB.'];
     if ((await client.getBalance({ address: faucetAccount.address })) < FAUCET_AMOUNT + parseEther('0.0002'))
       return [503, 'Test wallets have run out of test BNB for now. Use a browser wallet, or try again later.'];
     const wallet = createWalletClient({ account: faucetAccount, chain: bscTestnet, transport: http(RPC) });
     const fee = 100_000_000n; // 0.1 gwei floor, as everywhere: testnet RPCs sometimes report 0
-    const hash = await wallet.sendTransaction({ to, value: FAUCET_AMOUNT, maxFeePerGas: fee * 2n, maxPriorityFeePerGas: fee });
+    const hash = await wallet.sendTransaction({
+      to,
+      value: FAUCET_AMOUNT,
+      maxFeePerGas: fee * 2n,
+      maxPriorityFeePerGas: fee,
+    });
     faucet.funded[lc(to)] = Date.now();
     faucet.log.push([Date.now(), ip]);
     writeFileSync(FAUCET_STATE, JSON.stringify(faucet));
@@ -878,7 +920,12 @@ async function drip(address, signature, ip) {
   try {
     return await run;
   } catch (e) {
-    console.error('faucet error', String(e.shortMessage || e.message).split('\n')[0].slice(0, 160));
+    console.error(
+      'faucet error',
+      String(e.shortMessage || e.message)
+        .split('\n')[0]
+        .slice(0, 160),
+    );
     return [503, 'The test-BNB faucet could not send right now. Try again in a minute.'];
   }
 }
@@ -889,8 +936,15 @@ const readBody = (req) =>
     req.on('end', () => resolve(b));
   });
 
-createServer(async (req, res) => {
-  const url = new URL(req.url, 'http://x');
+async function handle(req, res) {
+  let url, pathname;
+  try {
+    url = new URL(req.url, 'http://x');
+    pathname = decodeURIComponent(url.pathname);
+  } catch {
+    res.writeHead(400, HEADERS);
+    return res.end('bad request');
+  }
   if (url.pathname === '/api/faucet' && req.method === 'POST') {
     let body = {};
     try {
@@ -901,9 +955,12 @@ createServer(async (req, res) => {
     return sendJson(req, res, status, error ? { error } : { ok: true, hash, amount: Number(FAUCET_AMOUNT) / 1e18 });
   }
   if (url.pathname.startsWith('/api/')) {
-    if (!idx.updatedAt && !process.env.DEMO_FAKE) await refresh();
+    if (!idx.updatedAt && !process.env.DEMO_FAKE) await ready();
     if (!idx.updatedAt)
-      return sendJson(req, res, 502, { error: 'Could not read BNB Chain testnet right now. Try again in a minute.' });
+      return sendJson(req, res, 503, {
+        error:
+          'The site has just restarted and is reading BNB Chain testnet. It takes about 3 minutes; this page then fills in by itself.',
+      });
     const base = {
       market: MARKET,
       priceBook: PRICEBOOK,
@@ -960,8 +1017,19 @@ createServer(async (req, res) => {
   const share = url.pathname.match(/^\/c\/(\d{1,9})\/?$/);
   const og = url.pathname.match(/^\/og\/(\d{1,9}|site)\.png$/);
   if (share || og || url.pathname === '/' || url.pathname === '/index.html') {
-    if (!idx.updatedAt && !process.env.DEMO_FAKE) await refresh();
-    const c = share || og ? await callNow(Number((share || og)[1])) : null;
+    const id = (share || og)?.[1];
+    // Before the first index is complete a call's name, record and result are unknown. Chat apps keep the first preview
+    // they get, so say "come back later" (with the app itself as the page) rather than show a wrong one.
+    if (id && id !== 'site' && !idx.updatedAt && !process.env.DEMO_FAKE) {
+      res.writeHead(503, {
+        ...HEADERS,
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Retry-After': '180',
+      });
+      return res.end(og ? 'starting' : pageWithMeta(SITE_META));
+    }
+    const c = id && id !== 'site' ? await callNow(Number(id)) : null;
     if (og) {
       if (og[1] !== 'site' && !c) {
         res.writeHead(404, HEADERS);
@@ -994,7 +1062,7 @@ createServer(async (req, res) => {
     res.writeHead(200, { ...HEADERS, 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
     return res.end(pageWithMeta(meta));
   }
-  let path = normalize(decodeURIComponent(url.pathname)).replace(/^(\.\.[/\\])+/, '');
+  let path = normalize(pathname).replace(/^(\.\.[/\\])+/, '');
   if (path === '/' || path === '') path = '/index.html';
   const file = join(DIST, path);
   if (!file.startsWith(DIST) || !existsSync(file) || !statSync(file).isFile()) {
@@ -1008,6 +1076,15 @@ createServer(async (req, res) => {
     'Cache-Control': immutable ? 'public, max-age=31536000, immutable' : 'no-cache',
   });
   res.end(readFileSync(file));
+}
+
+// One request must never stop the site: an unexpected error is logged and answered with a 500.
+createServer((req, res) => {
+  handle(req, res).catch((e) => {
+    console.error('request error', req.method, String(req.url).slice(0, 120), String(e?.message || e).slice(0, 200));
+    if (!res.headersSent) res.writeHead(500, HEADERS);
+    res.end();
+  });
 }).listen(PORT, '127.0.0.1', () =>
   console.log('sealed calls site on', PORT, 'market', MARKET, 'price book', PRICEBOOK),
 );

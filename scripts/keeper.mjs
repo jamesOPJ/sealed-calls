@@ -8,6 +8,9 @@ import { MARKET, PRICEBOOK, marketAbi, priceBookAbi, publicClient, walletFor, ac
 
 const START_BLOCK = BigInt(process.env.START_BLOCK || 0)
 const LOG_CHUNK = 5000n
+// Each round reads the last few minutes again: a node that lags behind the head answers "no events" for blocks it has
+// not seen yet, and a purchase skipped that way would never be refunded.
+const OVERLAP = 1000n
 const STATE = new URL(`./keeper-state-${MARKET.toLowerCase()}.json`, import.meta.url)
 const MAX_ROUND_DELAY = 7200n
 const Status = ["Open", "Settling", "Right", "Wrong", "Void"]
@@ -50,25 +53,64 @@ async function firstRoundAfter(token, t) {
 
 // ---------------------------------------------------------------- events
 
+function addBuyers(logs) {
+  for (const l of logs) {
+    const id = String(l.args.id)
+    state.buyers[id] ??= []
+    if (!state.buyers[id].includes(l.args.buyer)) state.buyers[id].push(l.args.buyer)
+  }
+}
+const heldSeen = new Set()
+
 async function syncLogs() {
   const head = await publicClient.getBlockNumber()
-  let from = BigInt(state.cursor)
+  let from = BigInt(state.cursor) - OVERLAP
+  if (from < START_BLOCK) from = START_BLOCK
   while (from <= head) {
     const to = from + LOG_CHUNK - 1n > head ? head : from + LOG_CHUNK - 1n
     const [bought, held] = await Promise.all([
       publicClient.getLogs({ address: MARKET, event: boughtEvent, fromBlock: from, toBlock: to }),
       publicClient.getLogs({ address: MARKET, event: heldEvent, fromBlock: from, toBlock: to })
     ])
-    for (const l of bought) {
-      const id = String(l.args.id)
-      state.buyers[id] ??= []
-      if (!state.buyers[id].includes(l.args.buyer)) state.buyers[id].push(l.args.buyer)
+    addBuyers(bought)
+    for (const l of held) {
+      const key = `${l.transactionHash}:${l.logIndex}`
+      if (heldSeen.has(key)) continue
+      heldSeen.add(key)
+      log("payment held for", l.args.account, String(l.args.amount), "wei (claimable with withdraw)", l.transactionHash)
     }
-    for (const l of held) log("payment held for", l.args.account, String(l.args.amount), "wei (claimable with withdraw)", l.transactionHash)
     from = to + 1n
-    state.cursor = String(from)
+    if (from > BigInt(state.cursor)) state.cursor = String(from)
   }
   save()
+}
+
+// The contract counts a call's buyers. If fewer are known here, purchases were missed: read the Bought events of those
+// calls again from the first block on. This runs after a round's settlements, a limited number of chunks per round, so
+// it never holds up the other calls; once at the head it starts over after 10 minutes.
+const RESCAN_CHUNKS = 100
+let rescanFrom = START_BLOCK
+let rescanAfter = 0 // ms
+const missingBuyers = (id, c) => Number(c.buyers) - (state.buyers[String(id)] ?? []).length
+
+async function findMissingBuyers(calls) {
+  if (Date.now() < rescanAfter) return
+  const ids = calls.map(([id]) => id)
+  const head = await publicClient.getBlockNumber()
+  log("calls", ids.join(", "), "have unknown buyers, reading purchases again from block", String(rescanFrom))
+  for (let k = 0; k < RESCAN_CHUNKS && rescanFrom <= head; k++) {
+    const to = rescanFrom + LOG_CHUNK - 1n > head ? head : rescanFrom + LOG_CHUNK - 1n
+    addBuyers(await publicClient.getLogs({ address: MARKET, event: boughtEvent, args: { id: ids }, fromBlock: rescanFrom, toBlock: to }))
+    rescanFrom = to + 1n
+  }
+  save()
+  const left = calls.filter(([id, c]) => missingBuyers(id, c) > 0).map(([id]) => id)
+  if (!left.length) rescanFrom = START_BLOCK
+  else if (rescanFrom > head) {
+    rescanFrom = START_BLOCK
+    rescanAfter = Date.now() + 600_000
+  }
+  log(left.length ? `still unknown buyers on calls ${left.join(", ")}` : "all buyers found")
 }
 
 const done = new Set(state.done ?? []) // calls with nothing left to do: settled, published and refunded
@@ -85,6 +127,7 @@ async function tick() {
     const res = await publicClient.multicall({ contracts: batch.map((id) => ({ address: MARKET, abi: marketAbi, functionName: "getCall", args: [id] })), allowFailure: false })
     batch.forEach((id, j) => calls.push([id, res[j]]))
   }
+  const short = [] // finished calls with fewer known buyers than the contract counted
   for (const [id, c] of calls) {
     const status = Status[c.status]
     try {
@@ -119,13 +162,16 @@ async function tick() {
             log(id, "refund", buyer, (await send(wallet, { address: MARKET, abi: marketAbi, functionName: "refund", args: [id, buyer] })).hash)
           }
         }
-        // Buyers are final once the call is no longer Open, so a call with every refund sent is finished.
-        if (!pending && (status === "Wrong" || c.revealed)) done.add(Number(id))
+        // Buyers are final once the call is no longer Open, so a call with every refund sent is finished, provided that
+        // every buyer the contract counted is known.
+        if (missingBuyers(id, c) > 0) short.push([id, c])
+        else if (!pending && (status === "Wrong" || c.revealed)) done.add(Number(id))
       }
     } catch (e) {
       log(id, status, "error:", String(e.shortMessage || e.message).split("\n")[0].slice(0, 200))
     }
   }
+  if (short.length) await findMissingBuyers(short)
 }
 
 const once = process.argv.includes("--once")

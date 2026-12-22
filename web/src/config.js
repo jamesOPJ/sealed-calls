@@ -14,5 +14,7 @@ export const STATUS = ['Open', 'Settling', 'Right', 'Wrong', 'Void'];
 export const MAINNET_RPC = 'https://bsc-rpc.publicnode.com';
 export const MAINNET_EXPLORER = 'https://bscscan.com';
 export const FOURMEME_HELPER3 = '0xF251F83e40a78868FcfA3FA4599Dad6494E46034';
+// Four.meme's TokenManager2, the only contract the in-app buy sends BNB to (Helper3's TOKEN_MANAGER_2 on mainnet).
+export const FOURMEME_MANAGER2 = '0x5c952063c7fc8610FFDB798152D69F0B9550762b';
 export const fourMemeTokenUrl = (token) => `https://four.meme/token/${token}`;
 export const pancakeSwapUrl = (token) => `https://pancakeswap.finance/swap?chain=bsc&outputCurrency=${token}`;

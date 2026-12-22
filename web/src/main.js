@@ -31,6 +31,7 @@ import {
   MAINNET_RPC,
   MAINNET_EXPLORER,
   FOURMEME_HELPER3,
+  FOURMEME_MANAGER2,
   fourMemeTokenUrl,
   pancakeSwapUrl,
 } from './config.js';
@@ -49,6 +50,15 @@ const esc = (s) =>
     (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c],
   );
 const short = (a) => `${a.slice(0, 6)}…${a.slice(-4)}`;
+// BNB amount to wei; null for text the chain cannot take (empty, negative, 1e-7).
+const toWei = (v) => {
+  try {
+    const wei = parseEther(String(v).trim());
+    return wei > 0n ? wei : null;
+  } catch {
+    return null;
+  }
+};
 const same = (a, b) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
 const publicClient = createPublicClient({ chain, transport: http(RPC) });
 const mainnetClient = createPublicClient({ chain: bsc, transport: http(MAINNET_RPC) });
@@ -65,6 +75,7 @@ const S = {
   myName: '',
   owed: 0n,
   bought: new Set(), // paid in this session, before the server has indexed it
+  refunded: new Set(), // refunds collected by hand in this session, before the server has indexed them
   decrypted: new Map(), // call id -> { up, moveBps } read in this browser tab (kept across a wallet switch, see rememberRead)
   calls: { status: 'open', token: 'all', sort: 'ending', q: '', items: [], total: 0 },
   callers: { min: 0, sort: 'rank', q: '', items: [], total: 0 },
@@ -134,6 +145,7 @@ function errText(e) {
       BadName: 'Names are 3 to 32 characters: letters, digits, _ - . or non-English characters, no spaces.',
       WrongAmount: 'The amount sent does not match the price. Reload the page and try again.',
       NoToken: 'Pick a token first.',
+      NothingToRefund: 'Nothing left to refund to this wallet for this call. It may already have been sent.',
     }[name];
     if (friendly) return friendly;
     if (name) return `The contract refused: ${name}`;
@@ -306,10 +318,13 @@ function progress(title, steps) {
     title,
     `<ul class="progress">${steps.map((s, i) => `<li id="ps${i}"><i></i><div>${esc(s)}<small></small></div></li>`).join('')}</ul><div class="msg" id="psMsg"></div><div id="psAfter"></div>`,
   );
+  // This job's own elements: another window may replace them while a wallet prompt is up.
+  const items = steps.map((_, i) => $(`ps${i}`));
+  const msg = $('psMsg');
+  const after = $('psAfter');
   let cur = -1;
   const set = (i, cls, note) => {
-    const li = $(`ps${i}`);
-    if (!li) return;
+    const li = items[i];
     li.className = cls;
     if (note !== undefined) li.querySelector('small').textContent = note;
   };
@@ -322,14 +337,21 @@ function progress(title, steps) {
     note(text) {
       if (cur >= 0) set(cur, 'active', text);
     },
+    // The transaction is out: its link stays on screen whatever happens next.
+    sent(hash, explorer = EXPLORER) {
+      const link = `<p class="msg"><a href="${explorer}/tx/${hash}" target="_blank" rel="noopener">Sent. Follow it on BscScan</a></p>`;
+      if (after.isConnected) after.innerHTML = link;
+      else modal(title, link);
+    },
     done(html) {
       if (cur >= 0) set(cur, 'done');
-      $('psAfter').innerHTML = html || '';
+      after.innerHTML = html || '';
+      return after.isConnected;
     },
     fail(e) {
-      if (cur >= 0) set(cur, 'fail');
-      $('psMsg').className = 'msg bad';
-      $('psMsg').textContent = errText(e);
+      if (cur >= 0) set(cur, e?.pending ? 'active' : 'fail');
+      msg.className = e?.pending ? 'msg' : 'msg bad';
+      msg.textContent = errText(e);
     },
   };
 }
@@ -433,9 +455,12 @@ function contentHtml(c) {
   </div>`;
 }
 
+const mineKey = (id, account = S.account) => `${id}:${(account || '').toLowerCase()}`; // for S.bought and S.refunded
+
 function callCard(c, { hideCaller = false } = {}) {
   const mine = same(c.caller, S.account);
-  const paid = c.paid || S.bought.has(c.id);
+  const paid = c.paid || S.bought.has(mineKey(c.id));
+  const refundSent = c.refundSent || S.refunded.has(mineKey(c.id));
   const live = isLive(c);
   const done = Math.min(1, Math.max(0, (now() - c.postedAt) / (c.expiry - c.postedAt)));
   const decrypted = S.decrypted.has(c.id);
@@ -458,9 +483,11 @@ function callCard(c, { hideCaller = false } = {}) {
   if (c.status === 'Right')
     outcome = `<div class="result right">✓ At the target when it ended<small>The caller earned ${bnb(c.price * c.buyers * 0.9)} and got the bond back.</small></div>`;
   if (c.status === 'Wrong')
-    outcome = `<div class="result wrong">✗ Not at the target when it ended<small>${c.buyers ? `${c.buyers} buyer${c.buyers === 1 ? '' : 's'} refunded, ${bnb(c.bond)} bond burned.` : 'Nobody had bought it, so the bond went back to the caller. It still counts as wrong.'}${paid ? ` You got your ${bnb(c.price)} back${c.refundSent ? '' : ' (sending)'}.` : ''}</small></div>`;
+    outcome = `<div class="result wrong">✗ Not at the target when it ended<small>${c.buyers ? `${c.buyers} buyer${c.buyers === 1 ? '' : 's'} refunded, ${bnb(c.bond)} bond burned.` : 'Nobody had bought it, so the bond went back to the caller. It still counts as wrong.'}${paid ? ` ${refundSent ? 'You got' : 'You get'} your ${bnb(c.price)} back${refundSent ? '.' : ' (sending).'}` : ''}</small></div>`;
   if (c.status === 'Void')
-    outcome = `<div class="result void">No price in time: everyone refunded<small>This call does not count.</small></div>`;
+    outcome = `<div class="result void">No price in time: everyone gets their money back<small>This call does not count.</small></div>`;
+  if (c.paid && !refundSent && (c.status === 'Wrong' || c.status === 'Void'))
+    outcome += `<div class="row"><button class="ghost" data-refund="${c.id}">Get my refund now</button></div><p class="msg">It is sent to your wallet automatically within a few minutes. If it has not arrived, collect it yourself here.</p>`;
   if (!live && (c.status === 'Open' || c.status === 'Settling'))
     outcome = `<div class="result wait">Ended. Result in a few minutes<small>Waiting for the first price after the end, then the result and the call are published.</small></div>`;
 
@@ -498,6 +525,7 @@ function callCard(c, { hideCaller = false } = {}) {
 function wireCards(root) {
   for (const b of root.querySelectorAll('[data-unlock]')) b.onclick = () => unlock(Number(b.dataset.unlock));
   for (const b of root.querySelectorAll('[data-reveal]')) b.onclick = () => reveal(Number(b.dataset.reveal));
+  for (const b of root.querySelectorAll('[data-refund]')) b.onclick = () => collectRefund(Number(b.dataset.refund));
   for (const b of root.querySelectorAll('[data-trade]'))
     b.onclick = () => tradeModal(findCall(Number(b.dataset.trade)));
   for (const b of root.querySelectorAll('[data-share]')) b.onclick = () => shareCall(findCall(Number(b.dataset.share)));
@@ -879,6 +907,8 @@ function renderProfile() {
 
 const formMove = () => Number($('fMove').value);
 const formPrice = () => Number($('fPrice').value);
+const MAX_DOWN = 99; // percent: a price cannot fall by 100% or more, so such a call could never be right
+const DOWN_LIMIT = `A down call can be at most ${MAX_DOWN}%: a price cannot fall by 100% or more, so the call could never be right.`;
 
 function renderPost() {
   if (!S.summary) return;
@@ -971,13 +1001,14 @@ function updatePreview() {
   const price = formPrice() || 0;
   const bond = Math.max(price, MIN_BOND_BNB);
   const total = bond + POST_FEE_BNB;
+  const tooFar = !S.form.up && move > MAX_DOWN;
   const ends = now() + S.form.hours * 3600;
   const target = t?.price ? t.price * (1 + ((S.form.up ? 1 : -1) * move) / 100) : null;
   $('postPreview').innerHTML = `<h3>Your call, as buyers will read it</h3>
     <div class="open-call ${S.form.up ? 'up' : 'down'}">
       <div class="dir">${S.form.up ? '▲ UP' : '▼ DOWN'} AT LEAST ${move.toFixed(move % 1 ? 1 : 0)}%</div>
-      <div class="target">${t ? `≈ ${S.form.up ? '≥' : '≤'} ${priceText(target, t.quoteSymbol)}` : 'Pick a token'} </div>
-      <p>${t ? `Right if ${esc(t.symbol)} is ${S.form.up ? 'at or above' : 'at or below'} the target at the end, ${when(ends)}. The exact start is the first relayed price after you post. Everyone can read the call once it settles.` : 'Search for a Four.meme token above.'}</p>
+      <div class="target">${tooFar ? 'Not possible' : t ? `≈ ${S.form.up ? '≥' : '≤'} ${priceText(target, t.quoteSymbol)}` : 'Pick a token'} </div>
+      <p>${tooFar ? DOWN_LIMIT : t ? `Right if ${esc(t.symbol)} is ${S.form.up ? 'at or above' : 'at or below'} the target at the end, ${when(ends)}. The exact start is the first relayed price after you post. Everyone can read the call once it settles.` : 'Search for a Four.meme token above.'}</p>
     </div>`;
   $('postCosts').innerHTML = `<h3>Money</h3>
     <dl>
@@ -995,8 +1026,12 @@ function updatePreview() {
     b.disabled = false;
     b.onclick = () => connect();
   } else {
-    b.textContent = t ? `Encrypt and post · ${bnb(total)}` : 'Pick a token first';
-    b.disabled = !t;
+    b.textContent = !t
+      ? 'Pick a token first'
+      : tooFar
+        ? `Down is at most ${MAX_DOWN}%`
+        : `Encrypt and post · ${bnb(total)}`;
+    b.disabled = !t || tooFar;
     b.onclick = post;
   }
 }
@@ -1371,7 +1406,15 @@ async function testnetSigner() {
 }
 
 async function waitTx(hash, client = publicClient, explorer = EXPLORER) {
-  const r = await client.waitForTransactionReceipt({ hash, timeout: 300_000 });
+  let replaced = null;
+  const onReplaced = (x) => (replaced = x.reason);
+  const r = await client.waitForTransactionReceipt({ hash, timeout: 300_000, onReplaced }).catch(() => {
+    const e = new Error('Sent, but not confirmed yet. It can still go through: check it before sending again.');
+    throw Object.assign(e, { pending: true });
+  });
+  // "Speed up" in a wallet sends the same transaction again (repriced); anything else means ours never ran.
+  if (replaced && replaced !== 'repriced')
+    throw new Error('This transaction was cancelled or replaced in your wallet, so it did not go through.');
   if (r.status !== 'success') throw new Error(`The transaction failed: ${explorer}/tx/${hash}`);
   return r;
 }
@@ -1400,29 +1443,59 @@ function tradeModal(c) {
     <p>${links}</p>`,
   );
   if (!inApp) return;
-  let quote = null;
+  if (!S.account) {
+    $('tBuy').textContent = 'Connect wallet to buy';
+    $('tBuy').onclick = async () => (await connect()) && tradeModal(findCall(c.id) || c);
+  }
+  const input = $('tAmount');
+  const note = $('tEstimate');
+  const buyBtn = $('tBuy');
+  // The buy uses exactly the amount in the box: a change drops the old estimate and blocks the button until the
+  // estimate for the new amount is in. `seq` drops answers that arrive after a newer question.
+  let quote = null; // { funds, value, spend, tokens, fee }
+  // The numbers come from a public RPC; the BNB goes only to Four.meme's known contract and never above the amount.
+  const priceFor = async (funds) => {
+    const [manager, currency, tokens, cost, fee, value, , spend] = await mainnetClient.readContract({
+      address: FOURMEME_HELPER3,
+      abi: helperAbi,
+      functionName: 'tryBuy',
+      args: [c.token, 0n, funds],
+    });
+    if (!same(manager, FOURMEME_MANAGER2) || BigInt(currency) !== 0n || value > funds || spend > funds)
+      throw new Error('the answer does not match Four.meme. Buy on four.meme instead.');
+    if (!(tokens > 0n)) throw new Error('nothing to buy here now. The token may have left its bonding curve.');
+    // Near the end of the curve only part of the amount can be spent.
+    if (cost + fee < (funds * 98n) / 100n)
+      throw new Error(
+        `only about ${Number(formatEther(cost + fee)).toFixed(4)} BNB of this token is left on the curve. Enter less.`,
+      );
+    return { funds, value, spend, tokens, fee };
+  };
+  let seq = 0;
   const estimate = async () => {
-    const amount = Number($('tAmount').value);
-    if (!(amount > 0)) return ($('tEstimate').textContent = 'Enter an amount.');
+    const mine = ++seq;
+    quote = null;
+    buyBtn.disabled = !!S.account;
+    const funds = toWei(input.value);
+    if (!funds) return (note.textContent = 'Enter an amount.');
+    note.textContent = 'Estimating…';
     try {
-      const funds = parseEther(String(amount));
-      quote = await mainnetClient.readContract({
-        address: FOURMEME_HELPER3,
-        abi: helperAbi,
-        functionName: 'tryBuy',
-        args: [c.token, 0n, funds],
-      });
-      $('tEstimate').textContent =
-        `≈ ${Number(formatEther(quote[2])).toLocaleString('en-US', { maximumFractionDigits: 0 })} ${c.asset} for ${amount} BNB (Four.meme fee ${Number(formatEther(quote[4])).toFixed(5)} BNB)`;
+      const q = await priceFor(funds);
+      if (mine !== seq) return;
+      quote = q;
+      buyBtn.disabled = false;
+      note.textContent = `≈ ${Number(formatEther(q.tokens)).toLocaleString('en-US', { maximumFractionDigits: 0 })} ${c.asset} for ${formatEther(funds)} BNB (Four.meme fee ${Number(formatEther(q.fee)).toFixed(5)} BNB)`;
     } catch (e) {
-      quote = null;
-      $('tEstimate').textContent = `Could not estimate: ${errText(e)}`;
+      if (mine === seq) note.textContent = `Could not estimate: ${errText(e)}`;
     }
   };
-  $('tAmount').oninput = estimate;
+  input.oninput = estimate;
   estimate();
-  $('tBuy').onclick = async () => {
-    if (!quote) return;
+  if (!S.account) return;
+  buyBtn.onclick = async () => {
+    const shown = quote;
+    if (!shown || toWei(input.value) !== shown.funds) return;
+    const account = S.account;
     const job = progress(`Buying ${c.asset} on mainnet`, [
       'Switch your wallet to BNB Chain mainnet',
       'Confirm the buy in your wallet (real BNB)',
@@ -1431,17 +1504,22 @@ function tradeModal(c) {
     try {
       job.step(0);
       await toMainnet();
-      const wallet = createWalletClient({ account: S.account, chain: bsc, transport: custom(window.ethereum) });
+      // The window may have been open for a while: price it again, and stop if it now gives clearly less than shown.
+      const q = await priceFor(shown.funds);
+      if (q.tokens < (shown.tokens * 98n) / 100n)
+        throw new Error('The price moved since the estimate, so nothing was sent. Open the trade window again.');
+      const wallet = createWalletClient({ account, chain: bsc, transport: custom(window.ethereum) });
       job.step(1);
       const hash = await wallet.writeContract({
-        address: quote[0],
+        address: FOURMEME_MANAGER2,
         abi: managerAbi,
         functionName: 'buyTokenAMAP',
-        args: [c.token, S.account, quote[7], (quote[2] * 95n) / 100n],
-        value: quote[5],
+        args: [c.token, account, q.spend, (q.tokens * 95n) / 100n],
+        value: q.value,
         ...(await feesOn(mainnetClient)),
       });
       job.step(2);
+      job.sent(hash, MAINNET_EXPLORER);
       await waitTx(hash, mainnetClient, MAINNET_EXPLORER);
       job.done(
         `<p class="msg good">Bought. <a href="${MAINNET_EXPLORER}/tx/${hash}" target="_blank" rel="noopener">See it on BscScan</a></p>`,
@@ -1557,8 +1635,7 @@ async function reveal(id) {
   ]);
   try {
     const r = await decryptCall(c, job, 0);
-    job.done(followHtml(c, r));
-    $('followTrade').onclick = () => tradeModal(c);
+    if (job.done(followHtml(c, r))) $('followTrade').onclick = () => tradeModal(c);
     rerenderCurrent();
   } catch (e) {
     job.fail(e);
@@ -1600,15 +1677,16 @@ async function unlock(id) {
       'Decrypt in this browser',
     ]);
     warmDecryption(); // in parallel with the payment
+    const account = S.account;
     try {
       job.step(0);
       const hash = await write({ functionName: 'buy', args: [BigInt(id)], value: price });
+      job.sent(hash);
       job.step(1);
       await waitTx(hash);
-      S.bought.add(id);
+      S.bought.add(mineKey(id, account));
       const r = await decryptCall(c, job, 2);
-      job.done(followHtml(c, r));
-      $('followTrade').onclick = () => tradeModal(c);
+      if (job.done(followHtml(c, r))) $('followTrade').onclick = () => tradeModal(c);
       rerenderCurrent();
       await refreshWallet();
     } catch (e) {
@@ -1618,15 +1696,39 @@ async function unlock(id) {
   };
 }
 
+// Refunds are sent by the keeper; the contract also lets anyone send one, so a buyer never depends on it.
+async function collectRefund(id) {
+  const account = S.account;
+  const job = progress('Getting your refund', ['Confirm in your wallet', 'Wait for the block']);
+  try {
+    job.step(0);
+    const hash = await write({ functionName: 'refund', args: [BigInt(id), account] });
+    job.sent(hash);
+    job.step(1);
+    await waitTx(hash);
+    S.refunded.add(mineKey(id, account));
+    job.done(
+      `<p class="msg good">Refunded. <a href="${EXPLORER}/tx/${hash}" target="_blank" rel="noopener">See it on BscScan</a></p>`,
+    );
+    rerenderCurrent();
+    await refreshWallet();
+  } catch (e) {
+    job.fail(e);
+  }
+}
+
 async function post() {
-  const t = S.form.token;
+  // Everything that goes on-chain is read here, once. Encrypting takes a while and the form can be edited meanwhile.
+  const { token: t, up, hours } = S.form;
+  const account = S.account;
   if (!t) return;
   const moveBps = Math.round(formMove() * 100);
   const priceNum = formPrice();
   if (!(moveBps >= 1 && moveBps <= 65000))
     return modal('Check the move', `<p>Use a move between 0.01% and 650%. Anything under 1% counts as 1%.</p>`);
-  if (!(priceNum > 0)) return modal('Check the price', `<p>The price must be above 0.</p>`);
-  const price = parseEther(String(priceNum));
+  if (!up && moveBps > MAX_DOWN * 100) return modal('Check the move', `<p>${DOWN_LIMIT}</p>`);
+  const price = toWei(priceNum);
+  if (!price) return modal('Check the price', `<p>Enter a price in BNB above 0, for example 0.002.</p>`);
   const minBond = parseEther(String(MIN_BOND_BNB));
   const bond = price > minBond ? price : minBond;
   const shownTotal = bond + parseEther(String(POST_FEE_BNB));
@@ -1644,7 +1746,7 @@ async function post() {
       address: S.market,
       abi,
       functionName: 'runningUntil',
-      args: [S.account, t.token],
+      args: [account, t.token],
     });
     if (Number(until) > now())
       throw new Error(
@@ -1660,42 +1762,47 @@ async function post() {
     const t0 = performance.now();
     const { encryptedValues, inputProof } = await f.encryptValues({
       values: [
-        { type: 'bool', value: S.form.up },
+        { type: 'bool', value: up },
         { type: 'uint16', value: moveBps },
       ],
       contractAddress: S.market,
-      userAddress: S.account,
+      userAddress: account,
     });
     job.note(`Encrypted in ${((performance.now() - t0) / 1000).toFixed(1)} s.`);
     const h = (v) => (typeof v === 'string' ? v : (v.bytes32Hex ?? v.handle));
     const block = await publicClient.getBlock();
-    const expiry = block.timestamp + BigInt(S.form.hours * 3600) + 180n;
+    const expiry = block.timestamp + BigInt(hours * 3600) + 180n;
+    if (!same(S.account, account))
+      throw new Error('The wallet changed while encrypting. Nothing was sent; post again.');
     job.step(3);
     const hash = await write({
       functionName: 'post',
       args: [t.token, expiry, price, h(encryptedValues[0]), h(encryptedValues[1]), inputProof],
       value: total,
     });
+    job.sent(hash);
     job.step(4);
     const receipt = await waitTx(hash);
     const id = Number(parseEventLogs({ abi, logs: receipt.logs, eventName: 'Posted' })[0].args.id);
     const posted = {
       id,
-      caller: S.account,
+      caller: account,
       callerName: S.myName,
       asset: t.symbol,
       status: 'Open',
       expiry: Number(expiry),
       price: priceNum,
     };
-    job.done(`<p class="msg good">Posted. It is live now; the start price is the next relayed price.</p>
+    const shown = job.done(`<p class="msg good">Posted. It is live now; the start price is the next relayed price.</p>
       <p class="msg">Share the link so people can unlock it. It shows the token, your record, the price and the end time; your direction and target stay sealed.</p>
       <div class="row"><button class="primary" id="shareMine">Share my call</button><button class="ghost" id="seeMine">See my call</button></div>`);
-    $('shareMine').onclick = () => shareCall(posted);
-    $('seeMine').onclick = () => {
-      $('modal').hidden = true;
-      go(`#call/${id}`);
-    };
+    if (shown) {
+      $('shareMine').onclick = () => shareCall(posted);
+      $('seeMine').onclick = () => {
+        $('modal').hidden = true;
+        go(`#call/${id}`);
+      };
+    }
     await refreshWallet();
     setTimeout(refreshVisible, 16000);
   } catch (e) {
@@ -1768,14 +1875,15 @@ renderWallet();
 window.addEventListener('hashchange', route);
 wireForm();
 wireLists();
+// Set before the first load, so the page fills in by itself when that load fails (the site restarting, no network).
+setInterval(refreshVisible, 15000);
+setInterval(() => S.summary && currentTab() === 'calls' && renderCalls(), 60000);
 await loadSummary().catch((e) => ($('callsGrid').innerHTML = `<p class="empty err">${esc(e.message)}</p>`));
 if (S.trial) refreshWallet().catch(() => {}); // needs the contract address from the summary
 await route();
 // With nothing open, start on ended calls so a first visit sees results instead of an empty list.
-if (currentTab() === 'calls' && S.calls.status === 'open' && !S.calls.total) {
+if (S.summary && currentTab() === 'calls' && S.calls.status === 'open' && !S.calls.total) {
   S.calls.status = 'ended';
   S.calls.sort = 'recent';
-  await loadCalls();
+  await loadCalls().catch(() => {});
 }
-setInterval(refreshVisible, 15000);
-setInterval(() => currentTab() === 'calls' && renderCalls(), 60000);
