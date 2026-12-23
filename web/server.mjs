@@ -1276,7 +1276,7 @@ async function handle(req, res) {
       res.writeHead(503, {
         ...HEADERS,
         'Content-Type': 'text/html; charset=utf-8',
-        'Cache-Control': 'no-store',
+        'Cache-Control': 'no-store, no-transform',
         'Retry-After': '180',
       });
       return res.end(og ? 'starting' : pageWithMeta(SITE_META));
@@ -1311,14 +1311,23 @@ async function handle(req, res) {
           image: `${PUBLIC_URL}/og/${c.id}.png?v=${encodeURIComponent(previewKey(present(c)).split(':').slice(1).join('-'))}`,
         }
       : SITE_META;
-    res.writeHead(200, { ...HEADERS, 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
+    // no-transform keeps the CDN from adding its analytics script to the page: the site says it has none.
+    res.writeHead(200, {
+      ...HEADERS,
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+    });
     return res.end(pageWithMeta(meta));
   }
   let path = normalize(pathname).replace(/^(\.\.[/\\])+/, '');
   if (path === '/' || path === '') path = '/index.html';
   const file = join(DIST, path);
   if (!file.startsWith(DIST) || !existsSync(file) || !statSync(file).isFile()) {
-    res.writeHead(404, { ...HEADERS, 'Content-Type': 'text/html; charset=utf-8' });
+    res.writeHead(404, {
+      ...HEADERS,
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+    });
     return res.end(NOT_FOUND);
   }
   const immutable = path.startsWith('/assets/');
