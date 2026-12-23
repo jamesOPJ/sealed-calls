@@ -104,6 +104,7 @@ const idx = {
   aclCursor: START_BLOCK,
   txs: new Map(), // id -> [{ kind, tx, block, account?, amount? }] from the market's events, in order
   access: new Map(), // lowercase handle -> [{ by, account, tx, block }] from the ACL's Allowed events
+  pushes: new Map(), // lowercase token -> [{ round, answer, sourceBlock, tx, block }] from the PriceBook, by round
   publicAt: new Map(), // lowercase handle -> { tx, block } from AllowedForDecryption
   delegations: [], // decryption delegations for this market: [{ delegator, delegate, until, tx, block }]
   callers: [],
@@ -116,10 +117,25 @@ const rounds = new Map(); // lowercase token -> [{ id, at, price }] sorted by id
 // and are read once; whether it has left its curve is re-read every 10 minutes. Not a Four.meme token: value null, and
 // `notToken` says whether the address is a wallet (no code, or an EIP-7702 delegation) rather than another contract.
 const mainnetCache = new Map();
-async function mainnetToken(token) {
+const freshToken = (key) => {
+  const hit = mainnetCache.get(key);
+  return !!hit && Date.now() - hit.at < (hit.value === null ? 300_000 : 600_000);
+};
+// Requests for the same thing at the same moment share one read.
+const inFlight = new Map();
+function shared(key, read) {
+  if (!inFlight.has(key))
+    inFlight.set(
+      key,
+      read().finally(() => inFlight.delete(key)),
+    );
+  return inFlight.get(key);
+}
+const mainnetToken = (token) =>
+  freshToken(lc(token)) ? mainnetCache.get(lc(token)) : shared(`token:${lc(token)}`, () => readMainnetToken(token));
+async function readMainnetToken(token) {
   const key = lc(token);
   const hit = mainnetCache.get(key);
-  if (hit && (hit.value === null ? Date.now() - hit.at < 300_000 : Date.now() - hit.at < 600_000)) return hit;
   let value = hit?.value ?? null;
   let notToken = hit?.notToken ?? null;
   try {
@@ -166,16 +182,27 @@ async function mainnetToken(token) {
     return hit ?? { at: 0, value: null, notToken: null, failed: true };
   }
   const entry = { at: Date.now(), value, notToken };
+  mainnetCache.delete(key); // so that the map stays ordered by age
   mainnetCache.set(key, entry);
+  // Any address can be looked up: beyond MAX_LOOKUPS the oldest ones that no call uses are forgotten.
+  if (mainnetCache.size > MAX_LOOKUPS)
+    for (const old of mainnetCache.keys())
+      if (!idx.tokens.has(old) && old !== key) {
+        for (const cache of [mainnetCache, liveCache, unpriced]) cache.delete(old);
+        break;
+      }
   return entry;
 }
+const MAX_LOOKUPS = 2000;
 
 // The live mainnet price, for display only (settlement uses the relayed rounds). Cached for a minute.
 const liveCache = new Map();
 const unpriced = new Map(); // lowercase token -> why the relay will not price it
-async function livePrice(token) {
+const freshPrice = (key) => Date.now() - (liveCache.get(key)?.at ?? 0) < 60_000;
+const livePrice = (token) =>
+  freshPrice(lc(token)) ? liveCache.get(lc(token)).price : shared(`price:${lc(token)}`, () => readLivePrice(token));
+async function readLivePrice(token) {
   const hit = liveCache.get(lc(token));
-  if (hit && Date.now() - hit.at < 60_000) return hit.price;
   try {
     const price = wei(await mainnetPrice(token));
     liveCache.set(lc(token), { at: Date.now(), price });
@@ -189,6 +216,30 @@ async function livePrice(token) {
     }
     return hit?.price ?? null;
   }
+}
+
+// Looking up a token that is not cached costs a few mainnet reads, so those lookups are limited: per visitor (an IPv6
+// visitor has a whole /64) and in all, counted per minute. Everything else the site answers from memory.
+const LOOKUPS_PER_VISITOR = 30;
+const LOOKUPS_PER_MINUTE = 200;
+const lookups = { minute: 0, total: 0, by: new Map() };
+function mayLookUp(ip) {
+  const minute = Math.floor(Date.now() / 60_000);
+  if (lookups.minute !== minute) Object.assign(lookups, { minute, total: 0, by: new Map() });
+  const who = ip.includes(':') && !ip.includes('.') ? visitorNet(ip) : ip;
+  const n = lookups.by.get(who) ?? 0;
+  if (n >= LOOKUPS_PER_VISITOR || lookups.total >= LOOKUPS_PER_MINUTE) return false;
+  lookups.by.set(who, n + 1);
+  lookups.total++;
+  return true;
+}
+// The first four groups of an IPv6 address, with :: written out.
+function visitorNet(ip) {
+  const [head, tail] = ip.split('::');
+  const left = head ? head.split(':') : [];
+  const right = tail ? tail.split(':') : [];
+  const zeros = tail === undefined ? [] : Array(Math.max(0, 8 - left.length - right.length)).fill('0');
+  return [...left, ...zeros, ...right].slice(0, 4).join(':');
 }
 
 // Runs fn over items, at most `limit` at a time.
@@ -322,10 +373,13 @@ async function refreshEvents() {
   let from = overlapFrom(idx.cursor);
   while (from <= head) {
     const to = from + 4999n > head ? head : from + 4999n;
-    const [b, r, n, p, st, rs] = (
-      await Promise.all(
-        Object.values(EVENTS).map((event) => client.getLogs({ address: MARKET, event, fromBlock: from, toBlock: to })),
-      )
+    const [b, r, n, p, st, rs, pushed] = (
+      await Promise.all([
+        ...Object.values(EVENTS).map((event) =>
+          client.getLogs({ address: MARKET, event, fromBlock: from, toBlock: to }),
+        ),
+        client.getLogs({ address: PRICEBOOK, event: pushedEvent, fromBlock: from, toBlock: to }),
+      ])
     ).map((logs) => logs.filter(firstSight));
     const note = (l, kind, extra = {}) => {
       const id = Number(l.args.id);
@@ -346,6 +400,19 @@ async function refreshEvents() {
     for (const l of st) note(l, 'settled');
     for (const l of rs) note(l, 'resolved', { status: STATUS[Number(l.args.status)] });
     for (const list of idx.txs.values()) list.sort((x, y) => x.block - y.block);
+    for (const l of pushed) {
+      const key = lc(l.args.token);
+      if (!idx.pushes.has(key)) idx.pushes.set(key, []);
+      idx.pushes.get(key).push({
+        round: Number(l.args.roundId),
+        answer: l.args.answer,
+        sourceBlock: Number(l.args.sourceBlock),
+        tx: l.transactionHash,
+        block: Number(l.blockNumber),
+      });
+    }
+    for (const key of new Set(pushed.map((l) => lc(l.args.token))))
+      idx.pushes.get(key).sort((x, y) => x.round - y.round);
     from = to + 1n;
     if (from > idx.cursor) idx.cursor = from;
   }
@@ -391,45 +458,12 @@ async function refreshAccess(head) {
 }
 
 // The receipts of one call: every transaction in order, with the two price rounds it was judged on (matched by token
-// and price in the PriceBook's Pushed events) and the access grants on its ciphertexts.
-const pushedCache = new Map(); // lowercase token -> { cursor, logs }
-async function pushesFor(token) {
-  const key = lc(token);
-  const entry = pushedCache.get(key) ?? { cursor: START_BLOCK, logs: [] };
-  const head = await client.getBlockNumber();
-  let from = overlapFrom(entry.cursor);
-  while (from <= head) {
-    const to = from + 4999n > head ? head : from + 4999n;
-    const logs = await client.getLogs({
-      address: PRICEBOOK,
-      event: pushedEvent,
-      args: { token },
-      fromBlock: from,
-      toBlock: to,
-    });
-    for (const l of logs) {
-      const round = Number(l.args.roundId);
-      if (entry.logs.some((x) => x.round === round)) continue;
-      entry.logs.push({
-        round,
-        answer: l.args.answer,
-        sourceBlock: Number(l.args.sourceBlock),
-        tx: l.transactionHash,
-        block: Number(l.blockNumber),
-      });
-    }
-    from = to + 1n;
-    if (from > entry.cursor) entry.cursor = from;
-  }
-  entry.logs.sort((a, b) => a.round - b.round);
-  pushedCache.set(key, entry);
-  return entry.logs;
-}
-
-async function proofOf(c) {
+// and price in the PriceBook's Pushed events) and the access grants on its ciphertexts. All from the index: opening
+// receipts reads nothing from the chain.
+function proofOf(c) {
   const txs = idx.txs.get(c.id) || [];
   const postedBlock = txs.find((t) => t.kind === 'posted')?.block ?? 0;
-  const pushes = await pushesFor(c.token);
+  const pushes = idx.pushes.get(lc(c.token)) || [];
   const after = pushes.filter((p) => p.block > postedBlock);
   const entry = c.entryRaw ? after.find((p) => String(p.answer) === c.entryRaw) : after[0];
   const exit = c.exitRaw
@@ -813,8 +847,18 @@ const SITE_META = {
 
 // A call shared seconds after posting may be newer than the index: read the chain once more before answering, so the
 // first link preview (which Telegram and X keep) is the call's and not the site's.
+// A number the contract has not reached yet is answered from its call count, read at most every 3 seconds.
+let counted = { at: 0, count: null };
+function callCount() {
+  if (Date.now() - counted.at > 3000)
+    counted = {
+      at: Date.now(),
+      count: client.readContract({ address: MARKET, abi, functionName: 'callCount' }).then(Number, () => 0),
+    };
+  return counted.count;
+}
 async function callNow(id) {
-  if (!idx.calls.has(id) && !process.env.DEMO_FAKE) await ready();
+  if (!idx.calls.has(id) && !process.env.DEMO_FAKE && id < (await callCount())) await ready();
   return idx.calls.get(id);
 }
 
@@ -959,6 +1003,8 @@ const readBody = (req) =>
     req.on('end', () => resolve(b));
   });
 
+const visitorIp = (req) => String(req.headers['cf-connecting-ip'] || req.socket.remoteAddress || '');
+
 async function handle(req, res) {
   let url, pathname;
   try {
@@ -973,7 +1019,7 @@ async function handle(req, res) {
     try {
       body = JSON.parse(await readBody(req)) || {};
     } catch {}
-    const ip = String(req.headers['cf-connecting-ip'] || req.socket.remoteAddress || '');
+    const ip = visitorIp(req);
     const [status, error, hash] = await drip(String(body.address || ''), String(body.signature || ''), ip);
     return sendJson(req, res, status, error ? { error } : { ok: true, hash, amount: Number(FAUCET_AMOUNT) / 1e18 });
   }
@@ -1003,14 +1049,7 @@ async function handle(req, res) {
     if (m) {
       const c = await callNow(Number(m[1]));
       if (!c) return sendJson(req, res, 404, { ...base, error: 'No call with this number yet.' });
-      try {
-        return sendJson(req, res, 200, { ...base, proof: await proofOf(c) });
-      } catch (e) {
-        return sendJson(req, res, 502, {
-          ...base,
-          error: 'Could not read the receipts from BNB Chain testnet right now.',
-        });
-      }
+      return sendJson(req, res, 200, { ...base, proof: proofOf(c) });
     }
     m = url.pathname.match(/^\/api\/call\/(\d{1,9})$/);
     if (m) {
@@ -1024,6 +1063,9 @@ async function handle(req, res) {
     if (m) {
       // Any address: says whether the relay will price it (a Four.meme token on mainnet) and its live price.
       const token = m[1].toLowerCase(); // any letter case; viem rejects a mixed-case address with a wrong checksum
+      const cached = freshToken(token) && (!mainnetCache.get(token).value || freshPrice(token));
+      if (!cached && !process.env.DEMO_FAKE && !mayLookUp(visitorIp(req)))
+        return sendJson(req, res, 429, { ...base, error: 'Too many token lookups right now. Try again in a minute.' });
       const found = process.env.DEMO_FAKE ? { value: null, notToken: null } : await mainnetToken(token);
       if (found.failed)
         return sendJson(req, res, 503, {
