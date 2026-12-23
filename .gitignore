@@ -36,3 +36,4 @@ scripts/relay-state*.json*
 
 # test-wallet faucet records (server)
 web/faucet-state.json*
+web/index-cache.json*

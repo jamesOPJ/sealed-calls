@@ -61,7 +61,9 @@ async function tokensNeedingARound() {
     const calls = open.filter((c) => c.token.toLowerCase() === t)
     const needsStart = calls.some((c) => lastAt <= c.postedAt)
     const needsEnd = calls.some((c) => now > c.expiry && lastAt <= c.expiry)
-    if (needsStart || needsEnd) due.push({ token: t, why: needsStart ? "start" : "end" })
+    // The newest post or end this price is for: it must come from a mainnet block after that moment.
+    const after = calls.flatMap((c) => [c.postedAt, ...(c.expiry < now ? [c.expiry] : [])]).filter((at) => at >= lastAt).reduce((a, b) => (a > b ? a : b), 0n)
+    if (needsStart || needsEnd) due.push({ token: t, why: needsStart ? "start" : "end", after })
   })
   return due
 }
@@ -104,8 +106,15 @@ async function pushDue() {
   const ready = due.filter((d) => Date.now() >= (failures.get(d.token)?.next ?? 0)).sort((x, y) => (failures.get(x.token)?.n ?? 0) - (failures.get(y.token)?.n ?? 0))
   // Every token that is due gets its turn, a batch at a time; each batch is read at one fresh mainnet block.
   for (let k = 0; k < ready.length; k += MAX_TOKENS_PER_PUSH) {
-    const batch = ready.slice(k, k + MAX_TOKENS_PER_PUSH)
-    const block = await mainnet.getBlockNumber({ cacheTime: 0 })
+    const chunk = ready.slice(k, k + MAX_TOKENS_PER_PUSH)
+    let head = await mainnet.getBlock()
+    for (let i = 0; i < 5 && chunk.some((d) => head.timestamp <= d.after); i++) {
+      await new Promise((r) => setTimeout(r, 1000)) // the next blocks are seconds away
+      head = await mainnet.getBlock()
+    }
+    const block = head.number
+    const batch = chunk.filter((d) => head.timestamp > d.after) // the rest: next loop
+    if (!batch.length) continue
     const prices = await Promise.all(batch.map((d) => priceOf(d, block)))
     const tokens = batch.map((d) => d.token).filter((_, i) => prices[i] !== null)
     if (!tokens.length) continue

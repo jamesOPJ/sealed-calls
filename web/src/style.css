@@ -390,3 +390,8 @@ a.caller-row:hover { text-decoration: none; }
 .see-settled { margin: 10px 0 0; font-size: 14.5px; font-weight: 600; }
 .see-settled a { color: var(--accent); text-decoration: none; }
 .see-settled a:hover, .see-settled a:focus-visible { text-decoration: underline; }
+.stale { margin: 14px 0 0; padding: 10px 14px; border: 1px solid var(--accent); border-radius: 10px; color: var(--fg); font-size: 15px; }
+/* Links that stand on their own are easy to hit with a finger. */
+@media (pointer: coarse) {
+  .rp-card footer a, .card-link, .share-btn, .see-settled a, .links a, #footLinks a, .proof-list a { display: inline-block; padding: 10px 4px; margin: -4px 0; min-width: 24px; }
+}

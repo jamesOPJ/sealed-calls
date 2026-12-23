@@ -13,6 +13,7 @@ const LOG_CHUNK = 5000n
 const OVERLAP = 1000n
 const STATE = new URL(`./keeper-state-${MARKET.toLowerCase()}.json`, import.meta.url)
 const MAX_ROUND_DELAY = 7200n
+const UNSOLD_MS = Number(process.env.UNSOLD_MS || 60_000)
 const Status = ["Open", "Settling", "Right", "Wrong", "Void"]
 const boughtEvent = parseAbiItem("event Bought(uint256 indexed id, address indexed buyer)")
 const heldEvent = parseAbiItem("event PaymentHeld(address indexed account, uint256 amount)")
@@ -124,10 +125,15 @@ const brief = (e) =>
 // of a round, with the decryptions side by side: one that never answers costs a round 90 seconds and delays nobody's
 // refund. Calls that failed before go behind the others.
 const MAX_DECRYPTS = 8
+const SOLD_DECRYPTS = 6
 const decryptFailures = new Map() // id -> times
 async function publish(calls) {
   const failures = (id) => decryptFailures.get(id) ?? 0
-  const turn = calls.sort(([a], [b]) => failures(a) - failures(b)).slice(0, MAX_DECRYPTS)
+  // Most places go to calls somebody paid for; the others keep some, so neither kind can hold up the other for good.
+  calls.sort(([a], [b]) => failures(a) - failures(b))
+  const sold = calls.filter(([, c]) => c.buyers > 0)
+  const first = sold.slice(0, SOLD_DECRYPTS)
+  const turn = [...first, ...calls.filter((x) => !first.includes(x))].slice(0, MAX_DECRYPTS)
   const results = await Promise.allSettled(turn.map(([, c]) => decryptPublic(Status[c.status] === "Void" ? [c.up, c.moveBps] : [c.right, c.up, c.moveBps])))
   for (const [k, [id, c]] of turn.entries()) {
     const status = Status[c.status]
@@ -163,10 +169,18 @@ async function tick() {
     const res = await publicClient.multicall({ contracts: batch.map((id) => ({ address: MARKET, abi: marketAbi, functionName: "getCall", args: [id] })), allowFailure: false })
     batch.forEach((id, j) => calls.push([id, res[j]]))
   }
+  // Calls with buyers first. Posting unsold calls is nearly free, so a pile of them gets a limited time per round and
+  // cannot hold up anyone's refund.
+  calls.sort(([, a], [, b]) => Number(b.buyers > 0) - Number(a.buyers > 0))
+  let unsoldUntil = null
   const toDecrypt = []
   const short = [] // finished calls with fewer known buyers than the contract counted
   for (const [id, c] of calls) {
     const status = Status[c.status]
+    if (!c.buyers) {
+      unsoldUntil ??= Date.now() + UNSOLD_MS
+      if (Date.now() > unsoldUntil) break
+    }
     try {
       if (status === "Open" && now > c.expiry) {
         const exitRound = await firstRoundAfter(c.token, c.expiry)

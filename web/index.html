@@ -25,6 +25,7 @@
 </header>
 
 <main>
+  <p class="stale" id="stale" role="status" hidden></p>
   <!-- ============================================================ calls -->
   <section class="view" id="view-calls">
     <div class="intro">
@@ -113,7 +114,7 @@
     </div>
     <div id="nameNudge"></div>
     <div class="post-layout">
-      <form class="post-form" id="postForm" onsubmit="return false">
+      <form class="post-form" id="postForm">
         <fieldset>
           <legend>Four.meme token</legend>
           <div id="fTokenPicked"></div>
@@ -201,6 +202,14 @@
             <li>Buyer addresses are public. Trading from the same wallet right after unlocking shows the call's direction; use another wallet.</li>
             <li>A buyer can pass a call on. The contract stops free riding on-chain, not screenshots.</li>
             <li>Down calls cannot be shorted on Four.meme; holders can sell.</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>What this site keeps about you</h3>
+          <ul>
+            <li>No accounts, cookies or analytics. Calls and decryption keys stay in your browser.</li>
+            <li>If you ask for a test wallet, your network address is kept for up to a day to limit how many each network can make, then deleted.</li>
+            <li>Your browser also talks to public BNB Chain and Ethereum nodes, to Zama's relayer and to where Zama keeps its public keys; they see your network address like any website does.</li>
           </ul>
         </div>
       </div>

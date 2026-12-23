@@ -34,6 +34,7 @@ import {
   FOURMEME_MANAGER2,
   fourMemeTokenUrl,
   pancakeSwapUrl,
+  movedBps,
 } from './config.js';
 
 const abi = artifact.abi;
@@ -169,14 +170,49 @@ function targetOf(c, up, moveBps) {
 async function api(path, params = {}) {
   const u = new URL(path, location.origin);
   for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null && v !== '') u.searchParams.set(k, v);
-  const r = await fetch(u);
-  const d = await r.json();
-  if (!r.ok) throw new Error(d.error || r.status);
+  let r, d;
+  try {
+    r = await fetch(u);
+    d = await r.json();
+  } catch {
+    throw new Error('Could not reach the site right now. This page tries again by itself.');
+  }
+  if (!r.ok) throw new Error(d.error || `The site answered with an error (${r.status}).`);
+  S.updatedAt = d.updatedAt;
+  S.serverAhead = d.now - Date.now() / 1000; // this device's clock may be off
+  renderStale();
   S.market = d.market;
   S.priceBook = d.priceBook;
   S.demo = new Set(d.demoAccounts || []);
   S.trialSet = new Set(d.trialAccounts || []);
   return d;
+}
+
+// When the site cannot read the chain, the page still answers, with what it knew: say so.
+function renderStale() {
+  const age = Date.now() / 1000 + S.serverAhead - S.updatedAt / 1000;
+  $('stale').hidden = !(age > 300);
+  $('stale').textContent =
+    `This page is ${span(age)} behind: the site cannot read BNB Chain testnet right now. Calls and payments on the chain are not affected.`;
+}
+
+// Lists are loaded again on every click and every 15 s (keep). An answer that arrives after a newer question is
+// dropped, and the 15 s refresh never overtakes something the visitor asked for. True when the answer was used.
+const asked = { calls: 0, callers: 0, profile: 0, single: 0 };
+const pending = {};
+const latest = (what) => {
+  const mine = ++asked[what];
+  return () => mine === asked[what];
+};
+async function loading(what, keep, read) {
+  if (keep && pending[what]) return false;
+  const newest = latest(what);
+  if (!keep) pending[what] = newest;
+  try {
+    return (await read(newest)) === true;
+  } finally {
+    if (pending[what] === newest) delete pending[what];
+  }
 }
 
 const viewer = () => (S.account ? S.account.toLowerCase() : undefined);
@@ -206,12 +242,14 @@ async function loadSummary() {
   renderLinks();
 }
 
-async function loadCalls({ more = false, keep = false } = {}) {
+const loadCalls = (o = {}) => loading('calls', o.keep, (newest) => readCalls(o, newest));
+async function readCalls({ more = false, keep = false }, newest) {
   const v = S.calls;
   if (v.status === 'mine' && !S.account) {
     v.items = [];
     v.total = 0;
-    return renderCalls();
+    renderCalls();
+    return true;
   }
   const offset = more ? v.items.length : 0;
   const limit = keep ? Math.max(PAGE, v.items.length) : PAGE;
@@ -225,22 +263,28 @@ async function loadCalls({ more = false, keep = false } = {}) {
     offset,
     limit,
   });
+  if (!newest()) return;
   v.items = more ? [...v.items, ...d.items] : d.items;
   v.total = d.total;
   renderCalls();
+  return true;
 }
 
-async function loadCallers({ more = false, keep = false } = {}) {
+const loadCallers = (o = {}) => loading('callers', o.keep, (newest) => readCallers(o, newest));
+async function readCallers({ more = false, keep = false }, newest) {
   const v = S.callers;
   const offset = more ? v.items.length : 0;
   const limit = keep ? Math.max(30, v.items.length) : 30;
   const d = await api('/api/callers', { min: v.min, sort: v.sort, q: v.q, offset, limit });
+  if (!newest()) return;
   v.items = more ? [...v.items, ...d.items] : d.items;
   v.total = d.total;
   renderCallers();
+  return true;
 }
 
-async function loadProfile({ more = false, keep = false } = {}) {
+const loadProfile = (o = {}) => loading('profile', o.keep, (newest) => readProfile(o, newest));
+async function readProfile({ more = false, keep = false }, newest) {
   const v = S.profile;
   if (!v.address) return;
   const offset = more ? v.items.length : 0;
@@ -257,11 +301,13 @@ async function loadProfile({ more = false, keep = false } = {}) {
     }),
     api('/api/calls', { caller: v.address, status: 'ended', sort: 'recent', limit: 40 }),
   ]);
+  if (!newest()) return;
   v.info = info.caller;
   v.items = more ? [...v.items, ...calls.items] : calls.items;
   v.total = calls.total;
   v.streak = streak.items.filter((c) => c.status !== 'Open' && c.status !== 'Settling').reverse();
   renderProfile();
+  return true;
 }
 
 async function refreshWallet() {
@@ -492,9 +538,12 @@ function callCard(c, { hideCaller = false } = {}) {
     outcome = `<div class="result wait">Ended. Result in a few minutes<small>Waiting for the first price after the end, then the result and the call are published.</small></div>`;
 
   let foot;
-  if (live && !mine && !paid && !decrypted) {
+  if (live && !mine && !paid && !decrypted && c.madePublic === 'all') {
+    foot = `<button class="primary unlock" data-free="${c.id}"><span>Read this call</span><span>free</span></button>
+      <p>Someone who could read this call has made it public on Zama's access list, so it is no longer for sale here. ${c.buyers} unlocked.</p>`;
+  } else if (live && !mine && !paid && !decrypted) {
     foot = `<button class="primary unlock" data-unlock="${c.id}"><span>Unlock this call</span><span>${bnb(c.price)}</span></button>
-      <p>Full refund if it is not at its target when it ends · ${c.buyers} unlocked · caller's bond ${bnb(c.bond)}</p>`;
+      <p>Full refund if it is not at its target when it ends · ${c.buyers} unlocked · caller's bond ${bnb(c.bond)}</p>${c.madePublic ? '<p>Part of this call has been made public by someone who could read it.</p>' : ''}`;
   } else if ((mine || paid) && live && !decrypted) {
     foot = `<div class="row"><button class="ghost" data-reveal="${c.id}">${mine ? 'Show my call' : 'Show the call'}</button></div><p>${mine ? 'Your call' : `You paid ${bnb(c.price)}`} · ${c.buyers} unlocked</p>`;
   } else if (live && decrypted) {
@@ -524,6 +573,7 @@ function callCard(c, { hideCaller = false } = {}) {
 
 function wireCards(root) {
   for (const b of root.querySelectorAll('[data-unlock]')) b.onclick = () => unlock(Number(b.dataset.unlock));
+  for (const b of root.querySelectorAll('[data-free]')) b.onclick = () => readFree(Number(b.dataset.free));
   for (const b of root.querySelectorAll('[data-reveal]')) b.onclick = () => reveal(Number(b.dataset.reveal));
   for (const b of root.querySelectorAll('[data-refund]')) b.onclick = () => collectRefund(Number(b.dataset.refund));
   for (const b of root.querySelectorAll('[data-trade]'))
@@ -615,15 +665,26 @@ async function shareCall(c) {
   };
 }
 
-async function loadSingle() {
+// wait: give a call posted seconds ago time to appear. The refresh every 15 s does not wait, and leaves a wait alone.
+async function loadSingle({ wait = false } = {}) {
   const v = S.single;
+  if (v.id == null || (!wait && v.waiting)) return;
+  const newest = latest('single');
+  v.waiting = wait;
   for (let tries = 0; ; tries++) {
     try {
-      v.call = (await api(`/api/call/${v.id}`, { viewer: viewer() })).call;
+      const { call } = await api(`/api/call/${v.id}`, { viewer: viewer() });
+      if (!newest()) return;
+      v.call = call;
+      v.waiting = false;
       break;
     } catch (e) {
       // A call posted seconds ago may not be indexed yet.
-      if (tries >= 5 || !/No call/.test(e.message)) throw e;
+      if (!newest()) return;
+      if (!wait || tries >= 5 || !/No call/.test(e.message)) {
+        v.waiting = false;
+        throw e;
+      }
       $('callView').innerHTML = `<p class="empty">Looking for call #${v.id}…</p>`;
       await new Promise((r) => setTimeout(r, 4000));
     }
@@ -700,7 +761,7 @@ async function loadProof(c) {
     )
     .join('');
   const status = d.public
-    ? `<p><b>Public now.</b> Since ${txLink(d.public.tx, 'this transaction')} anyone can decrypt it through Zama's public decryption, and the contract has stored it in the clear.</p>`
+    ? `<p><b>Public now.</b> Since ${txLink(d.public.tx, 'this transaction')} anyone can decrypt it through Zama's public decryption${c.revealed ? ', and the contract has stored it in the clear' : c.status === 'Open' ? '. A reader of the call opened it before its end; it is still judged and refunded as usual' : ''}.</p>`
     : `<p><b>Not public.</b> Only the addresses below are on Zama's access list for its two ciphertexts. Anyone on the list can add others (as a buyer can pass on a screenshot); such additions show up here too.</p>`;
   const kinds = {
     posted: 'Posted, encrypted',
@@ -727,7 +788,8 @@ async function loadProof(c) {
   if (c.revealed && c.entryPrice && c.exitPrice) {
     const m = c.revealed.moveBps / 10000;
     const target = c.entryPrice * (1 + (c.revealed.up ? m : -m));
-    const ok = c.revealed.up ? c.exitPrice >= target : c.exitPrice <= target;
+    const [entry, exit] = [BigInt(c.entryRaw), BigInt(c.exitRaw)];
+    const ok = (c.revealed.up ? exit > entry : exit < entry) && movedBps(entry, exit) >= c.revealed.moveBps;
     verdict = `<p class="verdict">Called ${c.revealed.up ? 'up' : 'down'} at least ${pctMove(c.revealed.moveBps)} from ${priceText(c.entryPrice, c.quoteSymbol)}: target ${c.revealed.up ? '≥' : '≤'} ${priceText(target, c.quoteSymbol)}. End ${priceText(c.exitPrice, c.quoteSymbol)} → ${ok ? 'right' : 'wrong'}.</p>`;
   }
   const typed = $('aclAddr')?.value; // keep an address being checked across a refresh
@@ -1039,6 +1101,7 @@ function updatePreview() {
 }
 
 function wireForm() {
+  $('postForm').onsubmit = (e) => e.preventDefault();
   for (const b of document.querySelectorAll('[data-dir]')) {
     b.onclick = () => {
       S.form.up = b.dataset.dir === 'up';
@@ -1304,6 +1367,8 @@ function accountModal() {
 
 function nameProblem(name) {
   const b = toBytes(name);
+  if (/[\p{C}\p{Zl}\p{Zp}\u115f\u1160\u2800\u3164\uffa0]/u.test(name))
+    return 'This name contains a character nobody can see. Type it again without it.';
   if (b.length < 3) return 'At least 3 characters.';
   if (b.length > 32) return 'Too long (32 bytes at most; a Chinese character takes 3).';
   for (const x of b)
@@ -1644,6 +1709,25 @@ async function reveal(id) {
   }
 }
 
+// A call that was made public early can be read without paying and without a wallet.
+async function readFree(id) {
+  const c = findCall(id);
+  const job = progress('Reading the call', ['Prepare decryption', "Ask Zama's key holders"]);
+  try {
+    job.step(0, 'First time only: loads the decryption library, a few seconds.');
+    const f = await getFhevm();
+    job.step(1);
+    const res = await f.decryptPublicValuesWithSignatures({ encryptedValues: [c.handles.up, c.handles.moveBps] });
+    const r = { up: Boolean(res.clearValues[0].value), moveBps: Number(res.clearValues[1].value) };
+    S.decrypted.set(c.id, r);
+    rememberRead();
+    if (job.done(followHtml(c, r))) $('followTrade').onclick = () => tradeModal(c);
+    rerenderCurrent();
+  } catch (e) {
+    job.fail(e);
+  }
+}
+
 async function unlock(id) {
   if (!S.account && !(await connect())) return;
   const c = findCall(id);
@@ -1817,7 +1901,7 @@ async function post() {
 function currentTab() {
   const h = location.hash.replace('#', '');
   if (h.startsWith('caller/')) return 'caller';
-  if (/^call\/\d+$/.test(h)) return 'call';
+  if (h.startsWith('call/')) return 'call';
   return ['calls', 'callers', 'post', 'how'].includes(h) ? h : 'calls';
 }
 
@@ -1841,16 +1925,33 @@ async function route() {
     if (tab === 'calls') await loadCalls();
     if (tab === 'callers') await loadCallers();
     if (tab === 'call') {
-      const id = Number(location.hash.slice('#call/'.length));
-      if (S.single.id !== id) Object.assign(S.single, { id, call: null });
-      await loadSingle();
+      const text = location.hash.slice('#call/'.length);
+      if (!/^\d{1,9}$/.test(text)) {
+        latest('single');
+        Object.assign(S.single, { id: null, call: null, waiting: false });
+        throw new Error('This link has no call number. Look at the open calls instead.');
+      }
+      const id = Number(text);
+      if (S.single.id !== id) {
+        Object.assign(S.single, { id, call: null });
+        $('callView').innerHTML = `<p class="empty">Loading call #${id}…</p>`;
+        delete $('callView').dataset.id;
+      }
+      await loadSingle({ wait: true });
     }
     if (tab === 'caller') {
       const addr = location.hash.slice('#caller/'.length);
+      if (!isAddress(addr, { strict: false })) {
+        latest('profile'); // drops an answer still on its way
+        S.profile.address = null;
+        $('profile').innerHTML = '';
+        throw new Error(
+          'This link is not a caller: an address is 0x followed by 40 characters. Open the list of callers instead.',
+        );
+      }
       if (!same(S.profile.address, addr))
         Object.assign(S.profile, { address: addr, status: 'open', items: [], total: 0, info: null, streak: [] });
-      await loadProfile();
-      if (!S.profile.total && S.profile.status === 'open') {
+      if ((await loadProfile()) && !S.profile.total && S.profile.status === 'open') {
         S.profile.status = 'ended';
         await loadProfile();
       }

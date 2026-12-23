@@ -6,21 +6,24 @@
 import { createServer } from 'node:http';
 import { readFileSync, readdirSync, existsSync, statSync } from 'node:fs';
 import { extname, join, normalize } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import {
   createPublicClient,
-  createWalletClient,
   http,
+  HttpRequestError,
+  keccak256,
   parseAbi,
   parseAbiItem,
   parseEther,
   isAddress,
   getAddress,
+  TimeoutError,
   verifyMessage,
 } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { bsc, bscTestnet } from 'viem/chains';
-import { RPC, MAINNET_RPC, STATUS } from './src/config.js';
+import { RPC, MAINNET_RPC, STATUS, movedBps } from './src/config.js';
 import { priceReader, launchKind, OPENFOUR_PHASE, Unpriced } from '../scripts/fourmeme-price.mjs';
 import { loadState, saveState } from '../scripts/state.mjs';
 import { callMeta, callImage, siteImage, html } from './og.mjs';
@@ -38,6 +41,8 @@ const PRICEBOOK = process.env.PRICEBOOK_ADDRESS;
 const START_BLOCK = BigInt(process.env.START_BLOCK || 0);
 if (!process.env.DEMO_FAKE && (!MARKET || !PRICEBOOK)) throw new Error('Set MARKET_ADDRESS and PRICEBOOK_ADDRESS');
 const DIST = new URL(`./${process.env.DIST_DIR || 'dist'}/`, import.meta.url).pathname; // DIST_DIR lets a test build run beside the live one
+// Where the index cache and the faucet's list are kept: next to this file, or a folder of its own.
+const STATE_DIR = process.env.STATE_DIR ? pathToFileURL(`${process.env.STATE_DIR}/`) : new URL('./', import.meta.url);
 const artifact = (p) => JSON.parse(readFileSync(new URL(`../artifacts/contracts/${p}`, import.meta.url))).abi;
 const abi = artifact('SealedCalls.sol/SealedCalls.json');
 const bookAbi = artifact('feeds/PriceBook.sol/PriceBook.json');
@@ -136,7 +141,7 @@ const mainnetToken = (token) =>
 async function readMainnetToken(token) {
   const key = lc(token);
   const hit = mainnetCache.get(key);
-  let value = hit?.value ?? null;
+  let value = complete(hit?.value) ? hit.value : null; // a name that could not be read is asked for again
   let notToken = hit?.notToken ?? null;
   try {
     const launch = await launchKind(mainnet, token);
@@ -181,7 +186,8 @@ async function readMainnetToken(token) {
     // A failed read says nothing about the token: keep what we had, or say that it could not be checked.
     return hit ?? { at: 0, value: null, notToken: null, failed: true };
   }
-  const entry = { at: Date.now(), value, notToken };
+  // An incomplete answer is only good for a minute.
+  const entry = { at: value && !complete(value) ? Date.now() - 540_000 : Date.now(), value, notToken };
   mainnetCache.delete(key); // so that the map stays ordered by age
   mainnetCache.set(key, entry);
   // Any address can be looked up: beyond MAX_LOOKUPS the oldest ones that no call uses are forgotten.
@@ -218,28 +224,30 @@ async function readLivePrice(token) {
   }
 }
 
-// Looking up a token that is not cached costs a few mainnet reads, so those lookups are limited: per visitor (an IPv6
-// visitor has a whole /64) and in all, counted per minute. Everything else the site answers from memory.
+// Looking up a token that is not cached costs a few mainnet reads, so those lookups are limited: per visitor and
+// in all, counted per minute. Everything else the site answers from memory.
 const LOOKUPS_PER_VISITOR = 30;
 const LOOKUPS_PER_MINUTE = 200;
 const lookups = { minute: 0, total: 0, by: new Map() };
 function mayLookUp(ip) {
   const minute = Math.floor(Date.now() / 60_000);
   if (lookups.minute !== minute) Object.assign(lookups, { minute, total: 0, by: new Map() });
-  const who = ip.includes(':') && !ip.includes('.') ? visitorNet(ip) : ip;
+  const who = visitorNet(ip);
   const n = lookups.by.get(who) ?? 0;
   if (n >= LOOKUPS_PER_VISITOR || lookups.total >= LOOKUPS_PER_MINUTE) return false;
   lookups.by.set(who, n + 1);
   lookups.total++;
   return true;
 }
-// The first four groups of an IPv6 address, with :: written out.
+// One visitor for the limits: an IPv4 address, or an IPv6 /56, which is what one home connection usually gets.
 function visitorNet(ip) {
+  if (!ip.includes(':') || ip.includes('.')) return ip;
   const [head, tail] = ip.split('::');
   const left = head ? head.split(':') : [];
   const right = tail ? tail.split(':') : [];
   const zeros = tail === undefined ? [] : Array(Math.max(0, 8 - left.length - right.length)).fill('0');
-  return [...left, ...zeros, ...right].slice(0, 4).join(':');
+  const groups = [...left, ...zeros, ...right].slice(0, 4).map((g) => g.padStart(4, '0'));
+  return groups.join(':').slice(0, 17) + '::/56';
 }
 
 // Runs fn over items, at most `limit` at a time.
@@ -264,6 +272,18 @@ const tokenInfo = (token) => ({
   roundId: 0,
 });
 
+// Puts what mainnet says about a token on its entry.
+const describe = (t, m) =>
+  Object.assign(t, {
+    fourMeme: true,
+    symbol: visible(m.symbol),
+    name: visible(m.name),
+    quoteSymbol: visible(m.quoteSymbol),
+    graduated: m.graduated,
+    quote: m.quote,
+    source: m.source,
+  });
+
 async function refreshTokens() {
   for (const token of [...SUGGESTED, ...[...idx.calls.values()].map((c) => c.token)])
     if (!idx.tokens.has(lc(token))) idx.tokens.set(lc(token), tokenInfo(token));
@@ -287,19 +307,17 @@ async function refreshTokens() {
       });
     t.price = t.livePrice ?? t.relayedPrice ?? null;
   });
+}
+
+// What only mainnet knows: names, symbols and live prices. Kept apart from the index: when mainnet's node does not
+// answer, calls, records and receipts are still up to date.
+async function readMainnet() {
+  const list = [...idx.tokens.values()];
   await eachLimited(list, 5, async (t) => {
     const { value: m, failed } = await mainnetToken(t.token);
     if (failed) return; // unknown for now, asked again in the next round
     t.fourMeme = !!m;
-    if (m)
-      Object.assign(t, {
-        symbol: m.symbol,
-        name: m.name,
-        quoteSymbol: m.quoteSymbol,
-        graduated: m.graduated,
-        quote: m.quote,
-        source: m.source,
-      });
+    if (m) describe(t, m);
   });
   // Live prices for tokens with a running call, and for the first 50 tokens the post form lists.
   const now = Date.now() / 1000;
@@ -395,7 +413,10 @@ async function refreshEvents() {
     for (const l of r)
       (idx.refunded.add(`${Number(l.args.id)}:${lc(l.args.buyer)}`),
         note(l, 'refunded', { account: l.args.buyer, amount: wei(l.args.amount) }));
-    for (const l of n) idx.names.set(lc(l.args.account), l.args.name);
+    for (const l of n) {
+      idx.names.delete(lc(l.args.account)); // a new name counts from now
+      idx.names.set(lc(l.args.account), l.args.name);
+    }
     for (const l of p) note(l, 'posted');
     for (const l of st) note(l, 'settled');
     for (const l of rs) note(l, 'resolved', { status: STATUS[Number(l.args.status)] });
@@ -555,6 +576,30 @@ function livePath(c) {
   return first ? { startPreview: first.price } : {};
 }
 
+// Names and token symbols are free text from the chain. Characters nobody can see (zero width, direction marks, blank
+// fillers) are left out, so they cannot make one name look like another.
+const visible = (text) =>
+  String(text ?? '')
+    .replace(
+      /[\p{C}\p{Zl}\p{Zp}\u034f\u115f\u1160\u17b4\u17b5\u2800\u3164\uffa0\u{fe00}-\u{fe0f}\u{e0100}-\u{e01ef}]/gu,
+      '',
+    )
+    .trim();
+// The contract keeps names unique byte by byte. Where two still look the same here, the one taken later shows its
+// address too.
+const shownNames = new Map(); // lowercase address -> name as shown
+function refreshNames() {
+  shownNames.clear();
+  const taken = new Set();
+  for (const [addr, raw] of idx.names) {
+    const name = visible(raw);
+    const look = name.normalize('NFKC').toLowerCase();
+    shownNames.set(addr, name && taken.has(look) ? `${name} (${addr.slice(0, 6)}…${addr.slice(-4)})` : name);
+    taken.add(look);
+  }
+}
+const nameOf = (addr) => shownNames.get(lc(addr)) || '';
+
 function wilsonLower(right, n) {
   if (!n) return null;
   const z = 1.96;
@@ -566,15 +611,13 @@ function wilsonLower(right, n) {
 // 0.5 = the token moved past the target one way (so one direction won), 0 = it did not move that far either way.
 // (Both cannot win: the end price cannot be above and below the start by the target at once.)
 function coinFlip(c) {
-  if (!c.revealed || !c.entryPrice || !c.exitPrice) return null;
-  const m = c.revealed.moveBps / 10000;
-  const up = c.exitPrice >= c.entryPrice * (1 + m) ? 1 : 0;
-  const down = c.exitPrice <= c.entryPrice * (1 - m) ? 1 : 0;
-  return (up + down) / 2;
+  if (!c.revealed || !c.entryRaw || !c.exitRaw) return null;
+  return movedBps(BigInt(c.entryRaw), BigInt(c.exitRaw)) >= c.revealed.moveBps ? 0.5 : 0;
 }
 
 function derive() {
   const now = Date.now() / 1000;
+  refreshNames();
   const by = new Map();
   for (const c of idx.calls.values()) {
     const key = lc(c.caller);
@@ -613,7 +656,7 @@ function derive() {
     const n = s.right + s.wrong;
     return {
       ...s,
-      name: idx.names.get(lc(s.address)) || '',
+      name: nameOf(s.address),
       settled: n,
       hitRate: n ? s.right / n : null,
       lb: wilsonLower(s.right, n),
@@ -653,6 +696,13 @@ const byRank = (a, b) =>
   b.settled - a.settled ||
   a.firstAt - b.firstAt;
 
+let readingMainnet = null;
+const refreshMainnet = () =>
+  (readingMainnet ??= readMainnet()
+    .catch((e) => console.error('mainnet refresh error', String(e.shortMessage || e.message).slice(0, 200)))
+    .finally(() => (readingMainnet = null)));
+const MAINNET_WAIT = 6000;
+
 let refreshing = null;
 async function refresh() {
   refreshing ??= (async () => {
@@ -663,7 +713,9 @@ async function refresh() {
       await refreshAccess(head);
       await refreshTokens();
       await refreshRounds();
+      await Promise.race([refreshMainnet(), new Promise((r) => setTimeout(r, MAINNET_WAIT))]);
       derive();
+      saveIndex();
     } catch (e) {
       console.error(
         'refresh error',
@@ -678,18 +730,77 @@ async function refresh() {
   return refreshing;
 }
 
-// The first index after a start takes a few minutes: requests then get an answer that says so instead of hanging.
+// The first index after a start can take a few minutes (without the cache): requests then get an answer that says so instead of hanging.
 const ready = () => Promise.race([refresh(), new Promise((r) => setTimeout(r, idx.updatedAt ? 20_000 : 1500))]);
 
 // Sort orders come from the query string: only the names listed here count, never inherited ones such as __proto__.
 const pick = (sorts, name, fallback) => (Object.hasOwn(sorts, name ?? '') ? sorts[name] : sorts[fallback]);
+
+// ---------------------------------------------------------------- index cache
+
+// What has been read from the chain so far, saved every few minutes, so a restart reads only the blocks since then
+// instead of everything from START_BLOCK. Only a cache: delete the file and the index is built again.
+const CACHE = new URL('index-cache.json', STATE_DIR);
+const CACHE_EVERY = Number(process.env.CACHE_EVERY_MS || 120_000);
+const cacheId = [2, lc(MARKET || ''), lc(PRICEBOOK || ''), String(START_BLOCK)].join(':'); // 2: the format
+const pack = (k, v) =>
+  typeof v === 'bigint'
+    ? { $big: String(v) }
+    : v instanceof Map
+      ? { $map: [...v] }
+      : v instanceof Set
+        ? { $set: [...v] }
+        : v;
+const unpack = (k, v) =>
+  v?.$big !== undefined ? BigInt(v.$big) : v?.$map ? new Map(v.$map) : v?.$set ? new Set(v.$set) : v;
+const complete = (v) => !!(v?.symbol && v.name && v.quoteSymbol && v.quoteSymbol !== '?');
+const CACHED = [
+  'calls',
+  'buyers',
+  'refunded',
+  'names',
+  'cursor',
+  'aclCursor',
+  'txs',
+  'access',
+  'publicAt',
+  'pushes',
+  'delegations',
+];
+let savedAt = Date.now();
+function saveIndex(force = false) {
+  if (!idx.updatedAt || (!force && Date.now() - savedAt < CACHE_EVERY)) return;
+  savedAt = Date.now();
+  const index = Object.fromEntries(CACHED.map((k) => [k, idx[k]]));
+  const tokens = [...mainnetCache]
+    .filter(([t, e]) => complete(e.value) && idx.tokens.has(t))
+    .map(([t, e]) => [t, e.value]);
+  try {
+    saveState(CACHE, { id: cacheId, data: JSON.stringify({ index, seenLogs, tokens }, pack) });
+  } catch (e) {
+    console.error('index cache not saved', String(e.message).slice(0, 200));
+  }
+}
+function loadIndex() {
+  const file = loadState(CACHE, (s) => typeof s.id === 'string' && typeof s.data === 'string');
+  if (!file || file.id !== cacheId) return;
+  const { index, seenLogs: seen, tokens } = JSON.parse(file.data, unpack);
+  for (const k of CACHED) idx[k] = index[k];
+  for (const x of seen) seenLogs.add(x);
+  // Known names until mainnet answers; read again right away (at: 0).
+  for (const [t, value] of tokens) {
+    mainnetCache.set(t, { at: 0, value, notToken: null });
+    idx.tokens.set(t, describe(tokenInfo(getAddress(t)), value));
+  }
+  console.log('index cache: from block', String(idx.cursor));
+}
 
 // ---------------------------------------------------------------- queries
 
 const callerSummary = (addr) =>
   idx.callers.find((c) => lc(c.address) === lc(addr)) || {
     address: addr,
-    name: idx.names.get(lc(addr)) || '',
+    name: nameOf(addr),
     posted: 0,
     right: 0,
     wrong: 0,
@@ -729,7 +840,12 @@ function present(c, viewer) {
       avgMoveBps: s.avgMoveBps,
     },
   };
-  if (c.status === 'Open') Object.assign(out, livePath(c));
+  if (c.status === 'Open') {
+    Object.assign(out, livePath(c));
+    // Anyone who may read a ciphertext can also make it public in Zama's access list: then the call has nothing to sell.
+    const open = [c.handles.up, c.handles.moveBps].filter((h) => idx.publicAt.has(lc(h))).length;
+    if (open) out.madePublic = open === 2 ? 'all' : 'part';
+  }
   if (viewer) {
     out.paid = idx.buyers.get(c.id)?.has(viewer) || false;
     out.refundSent = idx.refunded.has(`${c.id}:${viewer}`);
@@ -755,7 +871,7 @@ function queryCalls(p) {
   if (q) {
     list = list.filter((c) => {
       const t = idx.tokens.get(lc(c.token)) || {};
-      const name = idx.names.get(lc(c.caller)) || '';
+      const name = nameOf(c.caller);
       return (
         lc(c.caller).startsWith(q) ||
         name.toLowerCase().includes(q) ||
@@ -830,12 +946,12 @@ function pageWithMeta(meta) {
     ['name', 'twitter:image', meta.image],
   ].map(([k, n, v]) => `<meta ${k}="${n}" content="${html(v)}">`);
   if (meta.title !== SITE_META.title)
-    page = page.replace(/<title>[^<]*<\/title>/, `<title>${html(meta.title)} · Sealed Calls</title>`);
+    page = page.replace(/<title>[^<]*<\/title>/, () => `<title>${html(meta.title)} · Sealed Calls</title>`);
   page = page.replace(
     /<meta name="description" content="[^"]*">/,
-    `<meta name="description" content="${html(meta.description)}">`,
+    () => `<meta name="description" content="${html(meta.description)}">`,
   );
-  return page.replace('</head>', `${tags.join('\n')}\n</head>`);
+  return page.replace('</head>', () => `${tags.join('\n')}\n</head>`);
 }
 const SITE_META = {
   title: 'Sealed Calls · Four.meme calls you pay for only when they are right',
@@ -905,6 +1021,23 @@ const HEADERS = {
   'Cross-Origin-Embedder-Policy': 'require-corp',
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
+  'Strict-Transport-Security': 'max-age=31536000',
+  // Only this site's own code runs, and no other site can put this one in a frame. The FHE library is WebAssembly in
+  // worker threads started from blobs. Connections are open to any https address: Zama's relayer names the place of its
+  // public keys at run time, and a wallet extension may use its own node.
+  'Content-Security-Policy': [
+    "default-src 'none'",
+    "script-src 'self' 'wasm-unsafe-eval' blob:",
+    "worker-src 'self' blob:",
+    "connect-src 'self' data: blob: https:",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data:",
+    "font-src 'self'",
+    "manifest-src 'self'",
+    "base-uri 'none'",
+    "form-action 'none'",
+    "frame-ancestors 'none'",
+  ].join('; '),
 };
 
 function sendJson(req, res, status, body) {
@@ -925,7 +1058,8 @@ function sendJson(req, res, status, body) {
 const FAUCET_AMOUNT = parseEther(process.env.FAUCET_AMOUNT || '0.005');
 const FAUCET_DAILY = Number(process.env.FAUCET_DAILY || 30);
 const FAUCET_PER_IP = Number(process.env.FAUCET_PER_IP || 3);
-const FAUCET_STATE = new URL('./faucet-state.json', import.meta.url);
+const FAUCET_HOURLY = Number(process.env.FAUCET_HOURLY || 12); // so that a burst cannot use up a whole day
+const FAUCET_STATE = new URL('faucet-state.json', STATE_DIR);
 let faucetAccount = null;
 if (process.env.FAUCET_KEY_FILE) {
   const name = process.env.FAUCET_KEY_NAME || 'PRIVATE_KEY';
@@ -944,14 +1078,15 @@ const faucet = loadState(FAUCET_STATE, (s) => s.funded && typeof s.funded === 'o
 };
 // Without the list of who was funded, the limits are gone too: only the faucet stops, the site runs on. It stays off,
 // also after a restart, until the unreadable file kept by loadState is repaired or removed.
-if (readdirSync(new URL('.', import.meta.url)).some((f) => f.startsWith('faucet-state.json.bad-'))) {
+if (readdirSync(STATE_DIR).some((f) => f.startsWith('faucet-state.json.bad-'))) {
   faucetAccount = null;
   console.error('faucet off: its state file was unreadable, see web/faucet-state.json.bad-*');
 }
 let faucetQueue = Promise.resolve();
 // The request is signed by the test wallet itself, so nobody can have someone else's address funded or tagged "trial".
 const faucetMessage = (address) => `Sealed Calls test wallet ${address.toLowerCase()}`;
-async function drip(address, signature, ip) {
+async function drip(address, signature, visitor) {
+  const ip = visitorNet(visitor);
   if (!faucetAccount) return [503, 'Test wallets are not available right now.'];
   if (!isAddress(address, { strict: false })) return [400, 'Not an address.'];
   const to = getAddress(address.toLowerCase());
@@ -964,23 +1099,44 @@ async function drip(address, signature, ip) {
     faucet.log = faucet.log.filter(([t]) => t > day);
     if (faucet.log.length >= FAUCET_DAILY)
       return [429, "Today's test BNB for trial wallets is used up. Try again tomorrow."];
+    if (faucet.log.filter(([t]) => t > Date.now() - 3_600_000).length >= FAUCET_HOURLY)
+      return [429, 'Many test wallets were made in the last hour. Try again in an hour.'];
     if (faucet.log.filter(([, who]) => who === ip).length >= FAUCET_PER_IP)
       return [429, 'This network has made enough test wallets today.'];
     if ((await client.getBalance({ address: to })) >= parseEther('0.003'))
       return [409, 'This wallet already has test BNB.'];
     if ((await client.getBalance({ address: faucetAccount.address })) < FAUCET_AMOUNT + parseEther('0.0002'))
       return [503, 'Test wallets have run out of test BNB for now. Use a browser wallet, or try again later.'];
-    const wallet = createWalletClient({ account: faucetAccount, chain: bscTestnet, transport: http(RPC) });
-    const fee = 100_000_000n; // 0.1 gwei floor, as everywhere: testnet RPCs sometimes report 0
-    const hash = await wallet.sendTransaction({
+    const reported = await client.getGasPrice().catch(() => 0n);
+    const fee = reported > 100_000_000n ? reported : 100_000_000n; // 0.1 gwei floor, as everywhere
+    const nonce = await client.getTransactionCount({ address: faucetAccount.address, blockTag: 'pending' });
+    const serializedTransaction = await faucetAccount.signTransaction({
+      type: 'eip1559',
+      chainId: bscTestnet.id,
       to,
       value: FAUCET_AMOUNT,
+      gas: 21_000n,
+      nonce,
       maxFeePerGas: fee * 2n,
       maxPriorityFeePerGas: fee,
     });
+    const hash = keccak256(serializedTransaction);
+    // Counted before it is sent: when the node's answer gets lost, the coins may be on their way all the same.
+    const entry = [Date.now(), ip];
     faucet.funded[lc(to)] = Date.now();
-    faucet.log.push([Date.now(), ip]);
+    faucet.log.push(entry);
     saveState(FAUCET_STATE, faucet);
+    try {
+      await client.sendRawTransaction({ serializedTransaction });
+    } catch (e) {
+      const unclear = e.walk?.((x) => x instanceof HttpRequestError || x instanceof TimeoutError);
+      if (!unclear && !/already known|known transaction/i.test(`${e.details} ${e.message}`)) {
+        delete faucet.funded[lc(to)]; // refused: nothing was sent
+        faucet.log = faucet.log.filter((x) => x !== entry);
+        saveState(FAUCET_STATE, faucet);
+        throw e;
+      }
+    }
     return [200, null, hash];
   });
   faucetQueue = run.catch(() => {});
@@ -996,6 +1152,18 @@ async function drip(address, signature, ip) {
     return [503, 'The test-BNB faucet could not send right now. Try again in a minute.'];
   }
 }
+// Networks that asked for test BNB are kept for a day, for the limits above, and then deleted.
+setInterval(() => {
+  const kept = faucet.log.filter(([t]) => t > Date.now() - 86_400_000);
+  if (kept.length === faucet.log.length) return;
+  faucet.log = kept;
+  try {
+    saveState(FAUCET_STATE, faucet);
+  } catch (e) {
+    console.error('faucet list not saved', String(e.message).slice(0, 200));
+  }
+}, 3_600_000).unref();
+
 const readBody = (req) =>
   new Promise((resolve) => {
     let b = '';
@@ -1005,6 +1173,9 @@ const readBody = (req) =>
 
 const visitorIp = (req) => String(req.headers['cf-connecting-ip'] || req.socket.remoteAddress || '');
 
+const NOT_FOUND = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Not found · Sealed Calls</title>
+<body style="margin:15vh auto;max-width:30em;padding:0 20px;background:#1b1917;color:#ece6dc;font:17px/1.6 system-ui,sans-serif"><h1 style="font-size:24px">There is no page at this address.</h1><p><a style="color:#e0b45c" href="/">See the open calls</a></p></body></html>`;
+
 async function handle(req, res) {
   let url, pathname;
   try {
@@ -1013,6 +1184,11 @@ async function handle(req, res) {
   } catch {
     res.writeHead(400, HEADERS);
     return res.end('bad request');
+  }
+  // Cloudflare says how the visitor came; behind it everything is http.
+  if (req.headers['x-forwarded-proto'] === 'http' && !url.pathname.startsWith('/api/')) {
+    res.writeHead(301, { ...HEADERS, Location: PUBLIC_URL + url.pathname + url.search });
+    return res.end();
   }
   if (url.pathname === '/api/faucet' && req.method === 'POST') {
     let body = {};
@@ -1028,7 +1204,7 @@ async function handle(req, res) {
     if (!idx.updatedAt)
       return sendJson(req, res, 503, {
         error:
-          'The site has just restarted and is reading BNB Chain testnet. It takes about 3 minutes; this page then fills in by itself.',
+          'The site has just restarted and is reading BNB Chain testnet. This page fills in by itself, usually within a minute.',
       });
     const base = {
       market: MARKET,
@@ -1076,7 +1252,12 @@ async function handle(req, res) {
       return sendJson(req, res, 200, {
         ...base,
         token: m[1],
-        fourMeme: found.value,
+        fourMeme: found.value && {
+          ...found.value,
+          symbol: visible(found.value.symbol),
+          name: visible(found.value.name),
+          quoteSymbol: visible(found.value.quoteSymbol),
+        },
         notToken: found.notToken,
         price,
         unpriced: unpriced.get(token) ?? null,
@@ -1137,8 +1318,8 @@ async function handle(req, res) {
   if (path === '/' || path === '') path = '/index.html';
   const file = join(DIST, path);
   if (!file.startsWith(DIST) || !existsSync(file) || !statSync(file).isFile()) {
-    res.writeHead(404, HEADERS);
-    return res.end('not found');
+    res.writeHead(404, { ...HEADERS, 'Content-Type': 'text/html; charset=utf-8' });
+    return res.end(NOT_FOUND);
   }
   const immutable = path.startsWith('/assets/');
   res.writeHead(200, {
@@ -1220,6 +1401,8 @@ if (process.env.DEMO_FAKE) {
       status: live ? 'Open' : rnd() < 0.03 ? 'Void' : right ? 'Right' : 'Wrong',
       entryPrice: entry,
       exitPrice: exit,
+      entryRaw: String(BigInt(Math.round(entry * 1e18))),
+      exitRaw: exit == null ? null : String(BigInt(Math.round(exit * 1e18))),
       revealed: live ? null : { up, moveBps },
       handles: { up: '0x' + '0'.repeat(64), moveBps: '0x' + '0'.repeat(64), right: '0x' + '0'.repeat(64) },
     });
@@ -1227,6 +1410,16 @@ if (process.env.DEMO_FAKE) {
   derive();
   console.log('demo index:', n, 'calls,', callers.length, 'callers');
 } else {
+  try {
+    loadIndex();
+  } catch (e) {
+    console.error('index cache not used', String(e.message).slice(0, 200));
+  }
+  for (const signal of ['SIGTERM', 'SIGINT'])
+    process.on(signal, () => {
+      saveIndex(true);
+      process.exit(0);
+    });
   await refresh();
   setInterval(refresh, 15_000);
 }

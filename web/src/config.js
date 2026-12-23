@@ -18,3 +18,7 @@ export const FOURMEME_HELPER3 = '0xF251F83e40a78868FcfA3FA4599Dad6494E46034';
 export const FOURMEME_MANAGER2 = '0x5c952063c7fc8610FFDB798152D69F0B9550762b';
 export const fourMemeTokenUrl = (token) => `https://four.meme/token/${token}`;
 export const pancakeSwapUrl = (token) => `https://pancakeswap.finance/swap?chain=bsc&outputCurrency=${token}`;
+
+// How far a token moved between two prices (18-decimal integers), in basis points, either way. The same rounding as the
+// contract's _bps, so the site never disagrees with a verdict at the exact target.
+export const movedBps = (entry, exit) => Number(((exit > entry ? exit - entry : entry - exit) * 10000n) / entry);
